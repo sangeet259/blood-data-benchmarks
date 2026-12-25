@@ -182,3 +182,19 @@ All measurements ran **strictly sequentially** on an idle 4-core KVM VM (`0` str
 - `final/kafka/`: `test_kafka_blood.log` (`8/8`), Round-2 `kafka-blood-log-rel` + `kafka-blood-broker-rel` (`pagecache` & `fsync-stable`) JSON receipts, official CLI perf logs, and `kafka-dump-log.sh` logs.
 - `final/tsdb/`: `test_tsdb_blood.log` (`12/12`), `verify_gorilla_r2.log` (`202` chunks PASS), 102 JSON receipts covering Go `full_500k` (`GOGC=50/100/200`) and Round-2 `tsdb-blood` (`100k`/`250k`/`500k`, live + cold).
 - Round-1 quiet upstream baseline receipts preserved at `kafka-log/`, `kafka-broker/`, and `tsdb/`.
+
+---
+
+## 6. Post-Review Corrections & Additional Receipts
+
+Following a review of the harness code and committed JSONs, the following corrections and raw receipts were added:
+
+1. **New raw receipts committed in `final/cdc/`:**
+   - `cold_start_tiny_bench.json` & `cold_start_tiny_bench.txt`: raw `tiny_bench.c` (`vfork`+`wait4`, `taskset -c 0`, 1 warmup + 3 trials) measurements: `cdc-blood-rel` median **`2.571 ms`** (`2.329-8.704 ms`, `1.36 MiB` RSS) vs Redpanda Connect `v4.125.0` median **`757.417 ms`** (`751.308-773.582 ms`, `212.29 MiB` RSS) (**294.6x** faster, **156x** less RAM).
+   - `rc_1t_batched_tuned_gogc200.json` & `_verify.log`: 1-thread Redpanda Connect run using `pipeline_batched_tuned.yaml` + `GOGC=200` (`taskset -c 0`, `GOMAXPROCS=1`): **`41,913.2 ms`** (`11,929 ev/s`, `337.77 MiB` RSS, bit-exact `PASS`), putting 1-thread `cdc-blood` (`851.5 ms`) at **`49.2x`** faster vs Redpanda Connect's best-tuned 1-thread config.
+2. **Kafka `.log` scan thread parity:** `FairJavaScan.java` is single-threaded (`scanOnce` loops sequentially), so only **`1.59x`** (`156.9 ms` vs `249.1 ms`, 1t vs 1t) is like-for-like. Blood's `57.0 ms` (`4,511 MB/s`) is 4-thread scaling with no 4-thread Java counterpart.
+3. **TSDB ingest ratio cause:** At `500k` under `GOGC=200`, Go ran `go_num_gc: 0` (`0 ms` GC pause) and achieved `2.27 M/s` (no faster than `GOGC=50` at `2.33 M/s`), ruling out GC pauses as the cause of the widening `1.40x -> 2.58x` ratio. Scrapes per series drop `60 -> 24 -> 20`, tripling the share of samples paying cold series-registration cost.
+4. **Kafka `wire-client` concurrency:** `wire-client/main.go` sends 1 synchronous in-flight request per connection across 4 connections, so `14.5k` vs `36.2k msg/s` (`b=1`) reflects per-request RTT (`251 us` vs `96 us` p50), not Kafka's broker throughput ceiling (official `kafka-producer-perf-test` reached `27.1k msg/s` low-latency on ZGC, tying Blood's `27.6k` at `1.02x`).
+5. **Kafka `fsync-stable` `b=16`:** Blood's median latency was faster (`6.33 ms` vs `6.95 ms`); the `1,212` vs `2,140 msg/s` throughput drop came from a `124.6 ms` `p99` tail spike, and Round 1 `fdatasync` swung between `2,606` and `56 msg/s` (`p99 = 6.1 s`), so single-run `overlayfs` `fsync` throughput is too noisy to call cleanly.
+6. **VM cache topology & trial counts:** `sysinfo.txt` reports 4 vCPUs over 2 L1d/L1i/L2 cache instances (likely 2 physical Skylake-X cores with SMT). Live Kafka broker runs and full 500k Redpanda Connect runs are `n=1`; all TSDB runs, Blood CDC runs, `tiny_bench` cold-start runs, and Kafka `.log` scans are `n=3`.
+

@@ -1,0 +1,21 @@
+{
+  "engine": "redpanda-connect-4.125.0",
+  "binary_bytes": 350113952,
+  "binary_mib": 333.89,
+  "pipeline_yaml": "/home/antigravity/blood-bench/verify-report/final/cdc/pipeline_batched_tuned.yaml",
+  "input_path": "/home/antigravity/blood-bench/cdc-bench/baseline/data/cdc_500k.ndjson",
+  "output_path": "/tmp/rc_1t_tuned_out.ndjson",
+  "threads": 1,
+  "pin_cores": "0",
+  "input_events": 500000,
+  "input_bytes": 264811795,
+  "output_events": 328144,
+  "output_bytes": 106068542,
+  "elapsed_ms": 41913.24,
+  "input_events_per_sec": 11929.4,
+  "input_mb_per_sec": 6.03,
+  "peak_rss_kib": 345876,
+  "peak_rss_mib": 337.77,
+  "user_cpu_ms": 37296.04,
+  "sys_cpu_ms": 3900.41
+}

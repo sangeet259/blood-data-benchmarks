@@ -1,0 +1,64 @@
+{
+  "harness": "tiny_bench.c (vfork + wait4 rusage, pinned taskset -c 0, 1 warmup + 3 trials)",
+  "input": "1 Debezium CDC NDJSON line",
+  "cdc_blood_rel": {
+    "trials": [
+      {
+        "raw": "elapsed_ms=2.571 peak_rss_kib=1400 peak_rss_mib=1.37 exit=0",
+        "elapsed_ms": 2.571,
+        "peak_rss_kib": 1400,
+        "peak_rss_mib": 1.37,
+        "exit": 0
+      },
+      {
+        "raw": "elapsed_ms=2.329 peak_rss_kib=1396 peak_rss_mib=1.36 exit=0",
+        "elapsed_ms": 2.329,
+        "peak_rss_kib": 1396,
+        "peak_rss_mib": 1.36,
+        "exit": 0
+      },
+      {
+        "raw": "elapsed_ms=8.704 peak_rss_kib=1396 peak_rss_mib=1.36 exit=0",
+        "elapsed_ms": 8.704,
+        "peak_rss_kib": 1396,
+        "peak_rss_mib": 1.36,
+        "exit": 0
+      }
+    ],
+    "median_ms": 2.571,
+    "min_ms": 2.329,
+    "max_ms": 8.704,
+    "median_rss_mib": 1.36,
+    "median_rss_kib": 1396
+  },
+  "redpanda_connect_v4_125_0": {
+    "trials": [
+      {
+        "raw": "elapsed_ms=751.308 peak_rss_kib=214180 peak_rss_mib=209.16 exit=0",
+        "elapsed_ms": 751.308,
+        "peak_rss_kib": 214180,
+        "peak_rss_mib": 209.16,
+        "exit": 0
+      },
+      {
+        "raw": "elapsed_ms=773.582 peak_rss_kib=217380 peak_rss_mib=212.29 exit=0",
+        "elapsed_ms": 773.582,
+        "peak_rss_kib": 217380,
+        "peak_rss_mib": 212.29,
+        "exit": 0
+      },
+      {
+        "raw": "elapsed_ms=757.417 peak_rss_kib=219304 peak_rss_mib=214.16 exit=0",
+        "elapsed_ms": 757.417,
+        "peak_rss_kib": 219304,
+        "peak_rss_mib": 214.16,
+        "exit": 0
+      }
+    ],
+    "median_ms": 757.417,
+    "min_ms": 751.308,
+    "max_ms": 773.582,
+    "median_rss_mib": 212.29,
+    "median_rss_kib": 217380
+  }
+}

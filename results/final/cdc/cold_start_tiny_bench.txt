@@ -1,0 +1,7 @@
+# tiny_bench.c raw stdout (taskset -c 0, 1 warmup + 3 trials)
+cdc_blood_rel_r1: elapsed_ms=2.571 peak_rss_kib=1400 peak_rss_mib=1.37 exit=0
+cdc_blood_rel_r2: elapsed_ms=2.329 peak_rss_kib=1396 peak_rss_mib=1.36 exit=0
+cdc_blood_rel_r3: elapsed_ms=8.704 peak_rss_kib=1396 peak_rss_mib=1.36 exit=0
+redpanda_connect_r1: elapsed_ms=751.308 peak_rss_kib=214180 peak_rss_mib=209.16 exit=0
+redpanda_connect_r2: elapsed_ms=773.582 peak_rss_kib=217380 peak_rss_mib=212.29 exit=0
+redpanda_connect_r3: elapsed_ms=757.417 peak_rss_kib=219304 peak_rss_mib=214.16 exit=0
