@@ -1,0 +1,69 @@
+# Unmodified Redpanda Connect v4.125.0 declarative Debezium CDC streaming ETL pipeline
+# Environment variables:
+#   INPUT_PATH       - path to input NDJSON file
+#   OUTPUT_PATH      - path to output NDJSON file
+#   PIPELINE_THREADS - worker threads (1 or 4)
+http:
+  enabled: false
+
+logger:
+  level: ERROR
+
+cache_resources:
+  - label: dedup_window
+    lru:
+      cap: 65536
+
+input:
+  file:
+    paths:
+      - "${INPUT_PATH}"
+    scanner:
+      lines: {}
+
+pipeline:
+  threads: ${PIPELINE_THREADS:1}
+  processors:
+    # Stage 1: Filter out snapshot reads (op == "r"), deletes / null after, and amount_cents < 1000
+    - mapping: |
+        let op = this.op.string()
+        let amt = this.after.amount_cents.number().catch(-1)
+        root = if $op == "r" || $op == "d" || this.after == null || $amt < 1000 {
+          deleted()
+        } else {
+          this
+        }
+
+    # Stage 2: Stateful sliding-window deduplication on (source.table, after.id)
+    - dedupe:
+        cache: dedup_window
+        key: '${! json("source.table") + ":" + json("after.id").string() }'
+
+    # Stage 3: Flatten envelope, SHA-256 hash PII email, redact SSN, route tier tag, drop unneeded fields
+    - mapping: |
+        let amt = this.after.amount_cents.number()
+        let ssn = this.after.ssn.string()
+        let ssn_last4 = if $ssn.length() >= 4 { $ssn.slice($ssn.length() - 4) } else { $ssn }
+        root.amount_cents = $amt
+        root.currency = this.after.currency.string()
+        root.customer_id = this.after.customer_id.string()
+        root.email_sha256 = this.after.email.string().hash("sha256").encode("hex")
+        root.event_op = this.op.string()
+        root.event_ts_ms = this.ts_ms.number()
+        root.record_id = this.after.id.number()
+        root.region = this.after.region.string()
+        root.src_lsn = this.source.lsn.number()
+        root.src_table = this.source.table.string()
+        root.ssn_redacted = "***-**-" + $ssn_last4
+        root.tier = if $amt >= 100000 {
+          "platinum"
+        } else if $amt >= 25000 {
+          "gold"
+        } else {
+          "standard"
+        }
+
+output:
+  file:
+    path: "${OUTPUT_PATH}"
+    codec: lines

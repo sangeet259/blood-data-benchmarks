@@ -1,0 +1,671 @@
+namespace tsdb.tests
+
+// Comprehensive unit, SIMD, range-aggregation, zero-alloc budget, and
+// deterministic `std.sim.SimDisk` + `std.sys.SimFs` crash/fault-injection tests.
+
+priv fn assert_f64_near(got: f64, want: f64, eps: f64) needs { std.test.Asserts } {
+    let diff: f64 = if got >= want { got - want } else { want - got }
+    assert diff <= eps
+}
+
+priv fn assert_roundtrip_xor(ts_list: [i64], vals: [f64]) needs { std.test.Asserts } {
+    assert ts_list.len() == vals.len()
+    let c = tsdb.xor.XorChunk.new()
+    let i: u64 = 0u64
+    while i < ts_list.len() {
+        c.append(ts_list[i], vals[i])
+        i += 1u64
+    }
+    assert c.num_samples().to_u64() == ts_list.len()
+    let raw: [u8] = c.bytes_view()
+    let it = tsdb.xor.XorIter.new(raw)
+    let j: u64 = 0u64
+    while it.next(raw) {
+        assert j < ts_list.len()
+        assert it.t == ts_list[j]
+        assert it.val_bits == std.f64.to_bits(vals[j])
+        j += 1u64
+    }
+    assert !it.failed
+    assert j == ts_list.len()
+}
+
+test "xor gorilla regular intervals and full 120-sample chunk" {
+    let ts_list: Vec<i64> = []
+    let vals: Vec<f64> = []
+    let t: i64 = 1_700_000_000_000i64
+    for i in 0u64..120u64 {
+        ts_list.push(t + (i * 15_000u64).to_i64())
+        vals.push(100.0 + (i.to_f64() * 0.25))
+    }
+    assert_roundtrip_xor(ts_list.view_of(), vals.view_of())
+}
+
+test "xor gorilla all 5 dod buckets and exact prometheus asymmetric boundaries" {
+    // Delta-of-delta buckets in Prometheus xor.go:
+    //   0         -> 1 bit  (0)
+    //   14-bit    -> -8191 .. +8192      (prefix 10)
+    //   17-bit    -> -65535 .. +65536    (prefix 110)
+    //   20-bit    -> -524287 .. +524288  (prefix 1110)
+    //   64-bit    -> everything else     (prefix 1111)
+    let dods: [i64; 15] = [
+        0i64,
+        1i64, -1i64,
+        8192i64, -8191i64,
+        8193i64, -8192i64,
+        65536i64, -65535i64,
+        65537i64, -65536i64,
+        524288i64, -524287i64,
+        524289i64, -524288i64,
+    ]
+    let ts_list: Vec<i64> = []
+    let vals: Vec<f64> = []
+    let t: i64 = -42i64 // also exercises negative signed zigzag varint t0
+    let td: i64 = 1_000_000i64
+    ts_list.push(t)
+    vals.push(0.0)
+    t += td
+    ts_list.push(t)
+    vals.push(-0.0) // distinct bit pattern 0x8000...0000
+
+    let i: u64 = 0u64
+    while i < 15u64 {
+        td = td + dods[i]
+        t = t + td
+        ts_list.push(t)
+        // Exercise XOR value corner cases:
+        //   - unchanged (delta == 0)
+        //   - sigbits == 64 (leading=0, trailing=0 -> encodes 0 in 6 bits!)
+        //   - leading >= 32 clamped to 31 (tiny low-bit delta)
+        //   - NaN / Inf / subnormal
+        if i == 0u64 {
+            vals.push(-0.0)
+        } else if i == 1u64 {
+            vals.push(std.f64.from_bits(0xFFFF_FFFF_FFFF_FFFFu64 ^ std.f64.to_bits(-0.0)))
+        } else if i == 2u64 {
+            vals.push(std.f64.from_bits(std.f64.to_bits(vals[vals.len() - 1u64]) ^ 1u64))
+        } else if i == 3u64 {
+            vals.push(std.f64.from_bits(std.f64.to_bits(vals[vals.len() - 1u64]) ^ 3u64))
+        } else if i == 4u64 {
+            vals.push(std.f64.INFINITY)
+        } else if i == 5u64 {
+            vals.push(std.f64.NEG_INFINITY)
+        } else if i == 6u64 {
+            vals.push(std.f64.NAN)
+        } else if i == 7u64 {
+            vals.push(std.f64.from_bits(1u64)) // min subnormal
+        } else {
+            vals.push((i.to_f64() * 3.141592653589793) - 17.5)
+        }
+        i += 1u64
+    }
+    assert_roundtrip_xor(ts_list.view_of(), vals.view_of())
+}
+
+test "xor gorilla exact bit layout matches prometheus xor.go" {
+    // Hand-verified byte sequence for 3 samples:
+    //   (t=1000, v=1.0), (t=2000, v=1.0), (t=3000, v=2.0)
+    // Header: 0x00, 0x03
+    // Sample 0:
+    //   t0=1000 -> zigzag = 2000 = 0x07d0 -> uvarint bytes: 0xd0, 0x0f
+    //   v0=1.0  -> IEEE-754 BE: 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    // Sample 1:
+    //   tDelta=1000 = 0x03e8 -> uvarint bytes: 0xe8, 0x07
+    //   v1=1.0 == v0 -> 1 bit: 0
+    // Sample 2:
+    //   tDelta=1000, dod=0 -> 1 bit: 0
+    //   v2=2.0 (0x4000_0000_0000_0000) ^ 1.0 (0x3ff0_0000_0000_0000)
+    //        = 0x7ff0_0000_0000_0000
+    //     leading=1, trailing=52, sigbits=64-1-52=11, payload = 0x7ff (11 ones)
+    //     control bits: 1 (changed), 1 (new block), 00001 (5b leading=1), 001011 (6b sigbits=11), 11111111111 (11b)
+    // Bit stream after sample 1 uvarint (26 bits total = 3 bytes + 2 bits):
+    //   bits: 0 0 11 00001 001011 11111111111
+    //   grouped by 8:
+    //     00110000 = 0x30
+    //     10010111 = 0x97
+    //     11111111 = 0xff
+    //     11000000 = 0xc0
+    let c = tsdb.xor.XorChunk.new()
+    c.append(1000i64, 1.0)
+    c.append(2000i64, 1.0)
+    c.append(3000i64, 2.0)
+    let got: [u8] = c.bytes_view()
+    let want: [u8; 18] = [
+        0x00u8, 0x03u8,
+        0xd0u8, 0x0fu8,
+        0x3fu8, 0xf0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xe8u8, 0x07u8,
+        0x30u8, 0x97u8, 0xffu8, 0xc0u8,
+    ]
+    assert got.len() == 18u64
+    assert std.bytes.eq(got, want)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_wrapper(raw: [u8]) -> u64 {
+    let acc = tsdb.xor.SeriesAggAcc.empty()
+    tsdb.xor.scan_chunk_range(raw, 0i64, 9_999_999_999_999i64, mut acc)
+    acc.count
+}
+
+test "xor streaming range scan performs zero heap allocations" {
+    let c = tsdb.xor.XorChunk.new()
+    for i in 0u64..120u64 {
+        c.append((1000u64 + i * 15_000u64).to_i64(), i.to_f64() * 1.5)
+    }
+    let count = zero_alloc_scan_wrapper(c.bytes_view())
+    assert count == 120u64
+}
+
+priv fn scalar_intersect_ref(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < a.len() && ib < b.len() {
+        if a[ia] == b[ib] {
+            out.push(a[ia])
+            ia += 1u64
+            ib += 1u64
+        } else if a[ia] < b[ib] {
+            ia += 1u64
+        } else {
+            ib += 1u64
+        }
+    }
+    out
+}
+
+test "simd posting list intersection matches scalar oracle on balanced and skewed lists" {
+    // Balanced case (triggers AVX2 u32x8 block scan)
+    let a: Vec<u32> = []
+    let b: Vec<u32> = []
+    for i in 0u64..500u64 {
+        a.push((i * 2u64).to_u32())
+        b.push((i * 3u64).to_u32())
+    }
+    let got_bal = tsdb.index.intersect_sorted_u32(a.view_of(), b.view_of())
+    let ref_bal = scalar_intersect_ref(a.view_of(), b.view_of())
+    assert got_bal == ref_bal
+    assert got_bal.len() == 167u64
+
+    // Skewed case (1:250 ratio triggers galloping + AVX2 u32x8 terminal search)
+    let small: Vec<u32> = [0u32, 7u32, 128u32, 129u32, 999u32, 2048u32, 4998u32, 9999u32]
+    let big: Vec<u32> = []
+    for j in 0u64..2500u64 {
+        big.push((j * 2u64).to_u32())
+    }
+    let got_skew = tsdb.index.intersect_sorted_u32(small.view_of(), big.view_of())
+    let ref_skew = scalar_intersect_ref(small.view_of(), big.view_of())
+    assert got_skew == ref_skew
+    assert got_skew.len() == 4u64 // 0, 128, 2048, 4998
+
+    // Exhaustive gallop boundary check: every single index (including exact 8/16/32/lo+8 gallop boundaries!)
+    let big2: Vec<u32> = []
+    for k in 0u64..100u64 {
+        big2.push((k * 3u64 + 1u64).to_u32())
+    }
+    for k in 0u64..100u64 {
+        let needle_v: [u32; 1] = [(k * 3u64 + 1u64).to_u32()]
+        let got_one = tsdb.index.intersect_sorted_u32(needle_v, big2.view_of())
+        assert got_one.len() == 1u64 && got_one[0u64] == needle_v[0u64]
+    }
+
+    // Disjoint + edge lengths
+    let d1: Vec<u32> = [1u32, 2u32, 3u32]
+    let d2: Vec<u32> = [4u32, 5u32, 6u32]
+    assert tsdb.index.intersect_sorted_u32(d1.view_of(), d2.view_of()).len() == 0u64
+}
+
+test "head chunk rotation inverted matchers and range aggregations with counter reset" {
+    let head = tsdb.head.Head.with_capacity(64u64, 120u16)
+    let app = tsdb.head.HeadAppender.new()
+
+    let (s0, c0) = head.get_or_create_series(["__name__", "job", "env"], ["http_requests_total", "api", "prod"])
+    let (s1, c1) = head.get_or_create_series(["__name__", "job", "env"], ["http_requests_total", "api", "staging"])
+    let (s2, c2) = head.get_or_create_series(["__name__", "job", "env"], ["http_requests_total", "worker", "prod"])
+    assert c0 && c1 && c2
+
+    // Duplicate lookup must reuse exact ref without creating a new series.
+    let (s0_dup, c0_dup) = head.get_or_create_series(["env", "__name__", "job"], ["prod", "http_requests_total", "api"])
+    assert s0_dup == s0 && !c0_dup
+
+    // Append 250 samples to s0 (rotates 2 sealed chunks of 120 + 10 in active chunk),
+    // including a counter reset at sample 100 (drops from 990.0 -> 0.0, then +10.0/sec).
+    for i in 0u64..250u64 {
+        let t: i64 = (i * 1000u64).to_i64()
+        let v: f64 = if i < 100u64 { (i * 10u64).to_f64() } else { ((i - 100u64) * 10u64).to_f64() }
+        app.append(s0, t, v)
+    }
+    // Append 10 samples to s1 and s2.
+    for i in 0u64..10u64 {
+        let t: i64 = (i * 1000u64).to_i64()
+        app.append(s1, t, 50.0)
+        app.append(s2, t, 20.0)
+    }
+    let applied = tsdb.head.commit_mem(mut head, mut app)
+    assert applied == 270u64
+
+    let st = head.stats()
+    assert st.num_series == 3u64
+    assert st.num_sealed_chunks == 2u64
+    assert st.total_samples == 270u64
+
+    // Exported raw chunks for s0 must be 3 chunks: 120 + 120 + 10.
+    let chunks = head.copy_series_chunks(s0)
+    assert chunks.len() == 3u64
+    assert std.bytes.load_u16_be(chunks[0u64].view_of(), 0u64) == 120u16
+    assert std.bytes.load_u16_be(chunks[1u64].view_of(), 0u64) == 120u16
+    assert std.bytes.load_u16_be(chunks[2u64].view_of(), 0u64) == 10u16
+
+    // Range aggregations on s0 across chunk boundaries [90s, 110s] (spans reset at 100s!).
+    // Samples: 90..99 -> 900..990 (+90); reset 990->0 (+990 correction); 100..110 -> 0..100 (+100).
+    // Counter increase = (100 - 900) + 990 = 190 over 20s -> rate_raw = 9.5 / s!
+    let res_rate = tsdb.head.query_range(
+        head,
+        [tsdb.index.Matcher.Eq { name: "job", value: "api" }, tsdb.index.Matcher.Eq { name: "env", value: "prod" }],
+        90_000i64,
+        110_000i64,
+        tsdb.head.AggKind.RateRaw,
+    )
+    assert res_rate.len() == 1u64
+    assert res_rate[0u64].series_ref == s0
+    assert res_rate[0u64].sample_count == 21u64
+    assert_f64_near(res_rate[0u64].value, 9.5, 1e-9)
+
+    // Sum / Avg / Min / Max on s1 and s2 with real runtime Regex + Neq matchers.
+    let res_sum = tsdb.head.query_range(
+        head,
+        [
+            tsdb.index.Matcher.Regex { name: "__name__", pattern: "http_[a-z]+_total" },
+            tsdb.index.Matcher.Neq { name: "env", value: "prod" },
+        ],
+        0i64,
+        9_000i64,
+        tsdb.head.AggKind.Sum,
+    )
+    assert res_sum.len() == 1u64
+    assert res_sum[0u64].series_ref == s1
+    assert_f64_near(res_sum[0u64].value, 500.0, 1e-9)
+}
+
+test "runtime regex matcher supports alternation character classes anchors escapes and negation" {
+    let head = tsdb.head.Head.with_capacity(16u64, 120u16)
+    let app = tsdb.head.HeadAppender.new()
+    let (s0, _) = head.get_or_create_series(["topic", "cluster", "env"], ["cdc-orders-01", "prod-us-east", "prod"])
+    let (s1, _) = head.get_or_create_series(["topic", "cluster", "env"], ["cdc-users-99", "prod-eu-west", "prod"])
+    let (s2, _) = head.get_or_create_series(["topic", "cluster", "env"], ["payments.v2+live", "staging-us-east", "staging"])
+    let (s3, _) = head.get_or_create_series(["topic", "cluster", "env"], ["audit-log", "prod-us-east", "prod"])
+    app.append(s0, 1000i64, 10.0)
+    app.append(s1, 1000i64, 20.0)
+    app.append(s2, 1000i64, 30.0)
+    app.append(s3, 1000i64, 40.0)
+    let _ = tsdb.head.commit_mem(mut head, mut app)
+
+    // Alternation + character class + digits + anchored end
+    let q_alt = tsdb.head.query_suite_stats(
+        head,
+        [tsdb.index.Matcher.Regex { name: "topic", pattern: "(?:cdc|audit)-(?:orders|log)(?:-[0-9]{2})?" }],
+        0i64,
+        5000i64,
+        false,
+    )
+    assert q_alt.matched_series == 2u64 // s0 (10) + s3 (40)
+    assert_f64_near(q_alt.sum, 50.0, 1e-9)
+
+    // Escaped literal dot + plus + character class
+    let q_esc = tsdb.head.query_suite_stats(
+        head,
+        [tsdb.index.Matcher.Regex { name: "topic", pattern: "payments\\.v[0-9]\\+[a-z]{4}" }],
+        0i64,
+        5000i64,
+        false,
+    )
+    assert q_esc.matched_series == 1u64
+    assert_f64_near(q_esc.sum, 30.0, 1e-9)
+
+    // NotRegex (!~) combined with Regex (=~)
+    let q_neg = tsdb.head.query_suite_stats(
+        head,
+        [
+            tsdb.index.Matcher.Regex { name: "cluster", pattern: "prod-(us|eu)-(east|west)" },
+            tsdb.index.Matcher.NotRegex { name: "topic", pattern: "cdc-users-[0-9]+" },
+        ],
+        0i64,
+        5000i64,
+        false,
+    )
+    assert q_neg.matched_series == 2u64 // s0 (10) + s3 (40)
+    assert_f64_near(q_neg.sum, 50.0, 1e-9)
+}
+
+priv fn pack_test_labels(names: [str], vals: [str]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nb: [u8] = names[i]
+        let vb: [u8] = vals[i]
+        b.push_u16_le(nb.len().to_u16())
+        b.push_bytes(nb)
+        b.push_u16_le(vb.len().to_u16())
+        b.push_bytes(vb)
+        i += 1u64
+    }
+    b
+}
+
+test "unified 64-stripe head concurrent ingest immediate live query and parallel simdisk crash replay" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.tasks.PoolTasks } {
+        let wal_dir = "/tsdb-unified-wal"
+        let cfg = tsdb.wal.WalConfig {
+            segment_size: 8192u64
+            sync: tsdb.wal.SyncPolicy.Stable
+            compression: tsdb.wal.WalCompression.Snappy
+        }
+        {
+            let head = tsdb.striped.UnifiedHead.with_capacity(128u64, 10u16)
+            defer tsdb.striped.UnifiedHead.close(move head)
+            let wal = tsdb.wal.Wal.open(wal_dir, cfg)?
+            let wal_mu = std.sync.Mutex.new(move wal)
+
+            // 2 concurrent writers into the SAME UnifiedHead (64 stripes + 1 unified Postings + 1 Mutex<Wal>).
+            let (ok0, ok1) = all {
+                {
+                    let app = tsdb.striped.StripedAppender.with_capacity(64u64)
+                    let refs: Vec<u32> = []
+                    for i in 0u64..20u64 {
+                        let lbl = pack_test_labels(["__name__", "env", "topic"], ["msgs_total", "prod", "cdc-a-$i"])
+                        refs.push(tsdb.striped.get_or_create_series_striped(head, mut app, lbl.view_of(), 3u16))
+                    }
+                    for t in 0u64..15u64 {
+                        for i in 0u64..20u64 {
+                            app.append(refs[i], (1000u64 + t * 1000u64).to_i64(), (t + 1u64).to_f64())
+                        }
+                    }
+                    let res = try tsdb.striped.commit_striped_with_wal(head, wal_mu, cfg.compression, mut app)
+                    res is .Ok(_)
+                },
+                {
+                    let app = tsdb.striped.StripedAppender.with_capacity(64u64)
+                    let refs: Vec<u32> = []
+                    for i in 0u64..20u64 {
+                        let lbl = pack_test_labels(["__name__", "env", "topic"], ["msgs_total", "staging", "orders-$i"])
+                        refs.push(tsdb.striped.get_or_create_series_striped(head, mut app, lbl.view_of(), 3u16))
+                    }
+                    for t in 0u64..15u64 {
+                        for i in 0u64..20u64 {
+                            app.append(refs[i], (1000u64 + t * 1000u64).to_i64(), 10.0)
+                        }
+                    }
+                    let res = try tsdb.striped.commit_striped_with_wal(head, wal_mu, cfg.compression, mut app)
+                    res is .Ok(_)
+                },
+            }
+            assert ok0 && ok1
+
+            // Immediately query the LIVE unified Head in the same process (no merge step)!
+            let live_q = tsdb.striped.query_suite_stats_unified(
+                head,
+                [
+                    tsdb.index.Matcher.Regex { name: "topic", pattern: "cdc-a-[0-9]+" },
+                    tsdb.index.Matcher.Eq { name: "env", value: "prod" },
+                ],
+                0i64,
+                100_000i64,
+                false,
+            )
+            assert live_q.matched_series == 20u64
+            assert live_q.total_samples == 300u64
+            // Each series has sum 1..15 = 120 -> 20 * 120 = 2400.0
+            assert_f64_near(live_q.sum, 2400.0, 1e-9)
+
+            // Append a torn tail frame before power-loss crash!
+            let w_inner = std.sync.Mutex.into_inner(move wal_mu)
+            let torn: [u8; 11] = [
+                0x30u8, 0x00u8, 0x00u8, 0x00u8,
+                0xba, 0xad, 0xf0, 0x0d,
+                tsdb.wal.REC_SAMPLES | tsdb.wal.REC_FLAG_SNAPPY,
+                0x11u8, 0x22u8,
+            ]
+            let _ = try w_inner.append_raw(torn)
+            tsdb.wal.Wal.close(move w_inner)?
+        }
+
+        // Power-loss crash + parallel 4-worker WAL replay into fresh UnifiedHead!
+        std.sim.Disk.crash(4242u64)
+        let (rec_head, rec_wal, stats) = tsdb.striped.open_and_replay_parallel(wal_dir, cfg, 64u64, 10u16)?
+        defer tsdb.striped.UnifiedHead.close(move rec_head)
+        defer tsdb.wal.Wal.close_quiet(move rec_wal)
+
+        assert stats.torn_bytes_truncated == 11u64
+        assert rec_head.stats().num_series == 40u64
+        assert rec_head.stats().total_samples == 600u64
+
+        let rec_q = tsdb.striped.query_suite_stats_unified(
+            rec_head,
+            [tsdb.index.Matcher.Regex { name: "topic", pattern: "cdc-a-.*" }],
+            0i64,
+            100_000i64,
+            false,
+        )
+        assert rec_q.matched_series == 20u64
+        assert rec_q.total_samples == 300u64
+        assert_f64_near(rec_q.sum, 2400.0, 1e-9)
+    }
+}
+
+test "simdisk crash recovery preserves all durable commits and truncates torn tail" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let wal_dir = "/tsdb-wal"
+        let cfg = tsdb.wal.WalConfig {
+            segment_size: 4096u64
+            sync: tsdb.wal.SyncPolicy.Stable
+        }
+        let seg_p: str = ""
+        {
+            let head = tsdb.head.Head.with_capacity(16u64, 10u16)
+            let wal = tsdb.wal.Wal.open(wal_dir, cfg)?
+            defer tsdb.wal.Wal.close_quiet(move wal)
+            let app = tsdb.head.HeadAppender.new()
+
+            let (s0, c0) = head.get_or_create_series(["__name__", "host"], ["cpu_usage", "n1"])
+            let (s1, c1) = head.get_or_create_series(["__name__", "host"], ["cpu_usage", "n2"])
+            assert c0 && c1
+            app.mark_new_series(s0)
+            app.mark_new_series(s1)
+
+            // Commit batch 1 (30 samples -> triggers chunk rotation on s0 & s1).
+            for i in 0u64..15u64 {
+                app.append(s0, (1000u64 + i * 1000u64).to_i64(), i.to_f64() * 2.0)
+                app.append(s1, (1000u64 + i * 1000u64).to_i64(), i.to_f64() * 3.0)
+            }
+            let n1 = tsdb.head.commit_with_wal(mut head, mut wal, mut app)?
+            assert n1 == 30u64
+
+            // Commit batch 2.
+            for i in 15u64..25u64 {
+                app.append(s0, (1000u64 + i * 1000u64).to_i64(), i.to_f64() * 2.0)
+                app.append(s1, (1000u64 + i * 1000u64).to_i64(), i.to_f64() * 3.0)
+            }
+            let n2 = tsdb.head.commit_with_wal(mut head, mut wal, mut app)?
+            assert n2 == 20u64
+
+            // Simulate a partial / torn tail write directly onto the active segment,
+            // followed by a power-loss crash.
+            seg_p = tsdb.wal.segment_path(wal_dir, wal.cur_seg)
+            let bad_tail: [u8; 13] = [
+                0x40u8, 0x00u8, 0x00u8, 0x00u8, // claims 64-byte payload
+                0xdeu8, 0xadu8, 0xbeu8, 0xefu8, // bogus CRC32C
+                tsdb.wal.REC_SAMPLES,
+                0x01u8, 0x02u8, 0x03u8, 0x04u8, // truncated payload
+            ]
+            wal.append_raw(bad_tail)?
+        }
+
+        // Power-loss crash!
+        std.sim.Disk.crash(777u64)
+
+        // Cold replay from crashed SimDisk!
+        let (replayed_head, replayed_wal, stats) = tsdb.head.open_and_replay(wal_dir, cfg, 16u64, 10u16)?
+        defer tsdb.wal.Wal.close_quiet(move replayed_wal)
+
+        assert stats.torn_bytes_truncated == 13u64
+        assert stats.series_replayed == 2u64
+        assert stats.samples_replayed == 50u64
+        assert replayed_head.stats().total_samples == 50u64
+
+        // Verify exact query parity after crash recovery.
+        let got0 = tsdb.head.query_range(
+            replayed_head,
+            [tsdb.index.Matcher.Eq { name: "host", value: "n1" }],
+            0i64,
+            100_000i64,
+            tsdb.head.AggKind.Sum,
+        )
+        assert got0.len() == 1u64
+        // sum_{i=0..24} (2 * i) = 2 * 300 = 600.0
+        assert_f64_near(got0[0u64].value, 600.0, 1e-9)
+
+        // Confirm segment file was physically repaired on disk so a second replay sees 0 torn bytes.
+        let r_ser: Vec<tsdb.wal.WalSeriesEntry> = []
+        let r_smp = tsdb.wal.WalSample.SoA.new()
+        let stats2 = tsdb.wal.replay_wal(wal_dir, cfg.sync, mut r_ser, mut r_smp)?
+        assert stats2.torn_bytes_truncated == 0u64
+        assert stats2.samples_replayed == 50u64
+        assert std.sys.Fs.exists(seg_p)?
+    }
+}
+
+test "simdisk mid-write EIO and ENOSPC preserve head consistency and recover cleanly" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let wal_dir = "/tsdb-faults"
+        let cfg = tsdb.wal.WalConfig {
+            segment_size: 8192u64
+            sync: tsdb.wal.SyncPolicy.Stable
+        }
+        {
+            let head = tsdb.head.Head.with_capacity(16u64, 120u16)
+            let wal = tsdb.wal.Wal.open(wal_dir, cfg)?
+            defer tsdb.wal.Wal.close_quiet(move wal)
+            let app = tsdb.head.HeadAppender.new()
+
+            let (s0, _) = head.get_or_create_series(["__name__"], ["metric_a"])
+            app.mark_new_series(s0)
+            for i in 0u64..10u64 {
+                app.append(s0, (1000u64 + i * 1000u64).to_i64(), (i + 1u64).to_f64())
+            }
+            let ok_n = tsdb.head.commit_with_wal(mut head, mut wal, mut app)?
+            assert ok_n == 10u64
+
+            // Inject mid-write short write (prefix applied then EIO!) + subsector_tear!
+            // Batch 1 did 1 write_at (write_ops == 1), so short_write_at = 2 fires on batch 2's write!
+            std.sim.Disk.faults(std.sim.SimFsFaults {
+                eio_at: 0u64
+                space: 0u64
+                short_write_at: 2u64
+                subsector_tear: true
+            })
+
+            for i in 10u64..20u64 {
+                app.append(s0, (1000u64 + i * 1000u64).to_i64(), 999.0)
+            }
+            let failed_eio: bool = try {
+                let _ = tsdb.head.commit_with_wal(mut head, mut wal, mut app)?
+                false
+            } catch {
+                std.sys.IoError { .. } => true
+            }
+            assert failed_eio
+            app.rollback()
+            // Head was NOT mutated by the failed WAL commit!
+            assert head.stats().total_samples == 10u64
+
+            // Clear short_write_at, inject tight ENOSPC (space = 64 bytes -> fails next commit).
+            std.sim.Disk.faults(std.sim.SimFsFaults {
+                eio_at: 0u64
+                space: 64u64
+            })
+            for i in 10u64..30u64 {
+                app.append(s0, (1000u64 + i * 1000u64).to_i64(), 888.0)
+            }
+            let failed_enospc: bool = try {
+                let _ = tsdb.head.commit_with_wal(mut head, mut wal, mut app)?
+                false
+            } catch {
+                std.sys.IoError { .. } => true
+            }
+            assert failed_enospc
+            app.rollback()
+            assert head.stats().total_samples == 10u64
+
+            // Clear faults before closing and crashing.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        }
+        std.sim.Disk.crash(12345u64)
+
+        let (rec_head, rec_wal, stats) = tsdb.head.open_and_replay(wal_dir, cfg, 16u64, 120u16)?
+        defer tsdb.wal.Wal.close_quiet(move rec_wal)
+        assert stats.samples_replayed == 10u64
+        assert rec_head.stats().total_samples == 10u64
+        let res = tsdb.head.query_range(
+            rec_head,
+            [tsdb.index.Matcher.Eq { name: "__name__", value: "metric_a" }],
+            0i64,
+            100_000i64,
+            tsdb.head.AggKind.Sum,
+        )
+        assert res.len() == 1u64
+        assert_f64_near(res[0u64].value, 55.0, 1e-9)
+    }
+}
+
+test "simdisk snappy compressed wal roundtrip and torn-tail crash recovery" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let wal_dir = "/tsdb-snappy-wal"
+        let cfg = tsdb.wal.WalConfig {
+            segment_size: 4096u64
+            sync: tsdb.wal.SyncPolicy.Stable
+            compression: tsdb.wal.WalCompression.Snappy
+        }
+        {
+            let head = tsdb.head.Head.with_capacity(16u64, 120u16)
+            let wal = tsdb.wal.Wal.open(wal_dir, cfg)?
+            defer tsdb.wal.Wal.close_quiet(move wal)
+            let app = tsdb.head.HeadAppender.new()
+
+            let (s0, _) = head.get_or_create_series(["__name__", "env"], ["requests_total", "prod"])
+            app.mark_new_series(s0)
+            for i in 0u64..40u64 {
+                app.append(s0, (1_700_000_000_000u64 + i * 15_000u64).to_i64(), (i * 5u64).to_f64())
+            }
+            let n = tsdb.head.commit_with_wal(mut head, mut wal, mut app)?
+            assert n == 40u64
+
+            // Append corrupt Snappy frame tail to verify CRC32C + Snappy torn-tail truncation.
+            let bad_snappy: [u8; 11] = [
+                0x20u8, 0x00u8, 0x00u8, 0x00u8,
+                0x11u8, 0x22u8, 0x33u8, 0x44u8,
+                tsdb.wal.REC_SAMPLES | tsdb.wal.REC_FLAG_SNAPPY,
+                0xffu8, 0xffu8,
+            ]
+            wal.append_raw(bad_snappy)?
+        }
+        std.sim.Disk.crash(999u64)
+
+        let (rec_head, rec_wal, stats) = tsdb.head.open_and_replay(wal_dir, cfg, 16u64, 120u16)?
+        defer tsdb.wal.Wal.close_quiet(move rec_wal)
+        assert stats.torn_bytes_truncated == 11u64
+        assert stats.series_replayed == 1u64
+        assert stats.samples_replayed == 40u64
+        let q = tsdb.head.query_suite_stats(
+            rec_head,
+            [tsdb.index.Matcher.Eq { name: "env", value: "prod" }],
+            0i64,
+            2_000_000_000_000i64,
+            true,
+        )
+        assert q.matched_series == 1u64
+        assert q.total_samples == 40u64
+        // sum_{i=0..39} 5*i = 5 * 780 = 3900
+        assert_f64_near(q.sum, 3900.0, 1e-9)
+    }
+}

@@ -1,0 +1,26 @@
+# Blood compiler stores and build artifacts
+.blood/
+cdc-blood/bin/
+kafka-blood/bin/
+tsdb-blood/tsdb-blood
+tsdb-blood/tsdb-blood-thin
+tsdb-blood/tsdb-blood-v4
+tsdb-blood/work/
+
+# Downloaded upstream releases, compiled harnesses, and generated benchmark datasets
+baselines/**/bin/
+baselines/**/data/
+baselines/**/data-full/
+baselines/**/out/
+baselines/**/work/
+baselines/**/classes/
+baselines/kafka/kafka_2.13-*/
+*.tgz
+*.tar.gz
+*.class
+*.ndjson
+*.log
+*.index
+*.timeindex
+!results/**/*.log
+!results/**/*.json

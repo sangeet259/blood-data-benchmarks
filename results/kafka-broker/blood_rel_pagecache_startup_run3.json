@@ -1,0 +1,1 @@
+{"broker":"kafka-blood","binary":"/home/antigravity/blood-bench/kafka-blood/bin/kafka-blood-broker-rel","mode":"pagecache","pin_cores":"0-1","port":9092,"pid":76102,"cold_start_ms":14.474,"idle_vm_rss_kib":1344,"idle_vm_hwm_kib":1344,"work_dir":"/home/antigravity/blood-bench/verify-report/kafka-broker/work-blood_rel_pagecache"}

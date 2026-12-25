@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "name": "debezium-cdc-payments-etl",
+  "filters": [
+    { "path": "op", "op": "neq", "value": "r" },
+    { "path": "op", "op": "neq", "value": "d" },
+    { "path": "after", "op": "not_null" },
+    { "path": "after.amount_cents", "op": "gte_i64", "value": 1000 }
+  ],
+  "dedupe": {
+    "enabled": true,
+    "window_cap": 65536,
+    "key_paths": ["source.table", "after.id"],
+    "separator": ":"
+  },
+  "outputs": [
+    { "out": "amount_cents", "op": "copy_i64", "path": "after.amount_cents" },
+    { "out": "currency", "op": "copy_str", "path": "after.currency" },
+    { "out": "customer_id", "op": "copy_str", "path": "after.customer_id" },
+    { "out": "email_sha256", "op": "sha256_hex", "path": "after.email" },
+    { "out": "event_op", "op": "copy_str", "path": "op" },
+    { "out": "event_ts_ms", "op": "copy_i64", "path": "ts_ms" },
+    { "out": "record_id", "op": "copy_i64", "path": "after.id" },
+    { "out": "region", "op": "copy_str", "path": "after.region" },
+    { "out": "src_lsn", "op": "copy_i64", "path": "source.lsn" },
+    { "out": "src_table", "op": "copy_str", "path": "source.table" },
+    { "out": "ssn_redacted", "op": "redact_last4", "path": "after.ssn", "prefix": "***-**-" },
+    {
+      "out": "tier",
+      "op": "tier_i64",
+      "path": "after.amount_cents",
+      "rules": [
+        { "gte": 100000, "tag": "platinum" },
+        { "gte": 25000, "tag": "gold" }
+      ],
+      "default": "standard"
+    }
+  ]
+}

@@ -1,0 +1,733 @@
+namespace cdc_blood
+
+priv const SYNTH_CONFIG: str = r#"{
+  "version": 1,
+  "name": "synthetic-telemetry-etl",
+  "filters": [
+    { "path": "meta.env", "op": "eq", "value": "prod" },
+    { "path": "meta.source", "op": "neq", "value": "canary" },
+    { "path": "payload.user", "op": "not_null" },
+    { "path": "payload.metrics.score", "op": "gt_i64", "value": -50 },
+    { "path": "payload.metrics.score", "op": "lte_i64", "value": 500 },
+    { "path": "payload.metrics.flags", "op": "neq_i64", "value": 99 }
+  ],
+  "dedupe": {
+    "enabled": true,
+    "window_cap": 3,
+    "key_paths": ["meta.env", "payload.user.handle"],
+    "separator": "/"
+  },
+  "outputs": [
+    { "out": "env", "op": "copy_str", "path": "meta.env" },
+    { "out": "handle_hash", "op": "sha256_hex", "path": "payload.user.handle" },
+    { "out": "masked_code", "op": "redact_last4", "path": "payload.secret_code", "prefix": "MASK:" },
+    { "out": "score", "op": "copy_i64", "path": "payload.metrics.score" },
+    {
+      "out": "bucket",
+      "op": "tier_i64",
+      "path": "payload.metrics.score",
+      "rules": [
+        { "gte": 300, "tag": "apex" },
+        { "gte": 100, "tag": "mid" },
+        { "gte": 0, "tag": "low" }
+      ],
+      "default": "neg"
+    }
+  ]
+}"#
+
+priv const ALT_CONFIG_INLINE: str = r#"{
+  "version": 1,
+  "name": "alt-inline-test",
+  "filters": [
+    { "path": "op", "op": "eq", "value": "c" },
+    { "path": "after", "op": "not_null" },
+    { "path": "after.amount_cents", "op": "gte_i64", "value": 50000 }
+  ],
+  "dedupe": {
+    "enabled": true,
+    "window_cap": 16,
+    "key_paths": ["source.table", "after.id"],
+    "separator": ":"
+  },
+  "outputs": [
+    { "out": "amt", "op": "copy_i64", "path": "after.amount_cents" },
+    { "out": "mail_h", "op": "sha256_hex", "path": "after.email" },
+    { "out": "ssn_m", "op": "redact_last4", "path": "after.ssn", "prefix": "XXX-XX-" },
+    {
+      "out": "rank",
+      "op": "tier_i64",
+      "path": "after.amount_cents",
+      "rules": [{ "gte": 200000, "tag": "vip" }],
+      "default": "high"
+    }
+  ]
+}"#
+
+priv fn hex_sha256_ref(s: str) -> str {
+    let bs: [u8] = s
+    let d = std.crypto.sha256(bs)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let hex: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']
+    for i in 0..32 {
+        let b = d[i].to_u64()
+        out.push_byte(hex[(b >> 4u64) & 15u64])
+        out.push_byte(hex[b & 15u64])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn run_in_mem_lines(cfg_json: str, input_ndjson: str, threads: u64, chunk_bytes: u64) -> (str, RunStats) needs { std.tasks.Tasks } fails { PlanError, RunError, std.sys.IoError, std.Malformed } {
+    let cb: [u8] = cfg_json
+    let plan = compile_plan(cb)?
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        std.sys.Fs.write_atomic("/in.ndjson", input_ndjson)?
+        let rcfg = RunConfig {
+            input_path: "/in.ndjson",
+            output_path: "/out.ndjson",
+            threads,
+            checkpoint_path: .None,
+            chunk_bytes,
+        }
+        let st = run_pipeline(rcfg, plan)?
+        let out_txt = std.sys.Fs.read_text("/out.ndjson")?
+        (out_txt, st)
+    }
+}
+
+test "synthetic 3rd config proves zero hardcoding and exact LRU eviction" {
+    let lines = std.bytes.Bytes.new()
+    // 1: passes (score=-10 -> "neg", short code "ab" -> "MASK:ab", key "prod/u1")
+    lines.push_str("{\"meta\":{\"env\":\"prod\",\"source\":\"edge\"},\"payload\":{\"user\":{\"handle\":\"u1\"},\"metrics\":{\"score\":-10,\"flags\":1},\"secret_code\":\"ab\"}}\n")
+    // 2: dropped (meta.env != prod)
+    lines.push_str("{\"meta\":{\"env\":\"dev\",\"source\":\"edge\"},\"payload\":{\"user\":{\"handle\":\"u1\"},\"metrics\":{\"score\":100,\"flags\":1},\"secret_code\":\"12345\"}}\n")
+    // 3: dropped (meta.source == canary)
+    lines.push_str("{\"meta\":{\"env\":\"prod\",\"source\":\"canary\"},\"payload\":{\"user\":{\"handle\":\"u2\"},\"metrics\":{\"score\":100,\"flags\":1},\"secret_code\":\"12345\"}}\n")
+    // 4: dropped (payload.metrics.score == -50, fails gt_i64 -50)
+    lines.push_str("{\"meta\":{\"env\":\"prod\",\"source\":\"edge\"},\"payload\":{\"user\":{\"handle\":\"u2\"},\"metrics\":{\"score\":-50,\"flags\":1},\"secret_code\":\"12345\"}}\n")
+    // 5: dropped (payload.metrics.flags == 99, fails neq_i64 99)
+    lines.push_str("{\"meta\":{\"env\":\"prod\",\"source\":\"edge\"},\"payload\":{\"user\":{\"handle\":\"u2\"},\"metrics\":{\"score\":100,\"flags\":99},\"secret_code\":\"12345\"}}\n")
+    // 6: passes (key "prod/u2", score=150 -> "mid", code "abcdef" -> "MASK:cdef")
+    lines.push_str("{\"meta\":{\"env\":\"prod\",\"source\":\"edge\"},\"payload\":{\"user\":{\"handle\":\"u2\"},\"metrics\":{\"score\":150,\"flags\":2},\"secret_code\":\"abcdef\"}}\n")
+    // 7: duplicate of u1 (promotes u1 to MRU -> LRU order is [u1, u2])
+    lines.push_str("{\"meta\":{\"env\":\"prod\",\"source\":\"edge\"},\"payload\":{\"user\":{\"handle\":\"u1\"},\"metrics\":{\"score\":20,\"flags\":2},\"secret_code\":\"9999\"}}\n")
+    // 8: passes (key "prod/u3", score=350 -> "apex", LRU=[u3, u1, u2])
+    lines.push_str("{\"meta\":{\"env\":\"prod\",\"source\":\"edge\"},\"payload\":{\"user\":{\"handle\":\"u3\"},\"metrics\":{\"score\":350,\"flags\":0},\"secret_code\":\"WXYZ9\"}}\n")
+    // 9: passes (key "prod/u4", score=50 -> "low"; cap=3 evicts u2! LRU=[u4, u3, u1])
+    lines.push_str("{\"meta\":{\"env\":\"prod\",\"source\":\"edge\"},\"payload\":{\"user\":{\"handle\":\"u4\"},\"metrics\":{\"score\":50,\"flags\":0},\"secret_code\":\"00001\"}}\n")
+    // 10: u1 is STILL in LRU (was promoted by #7!) -> dropped as duplicate!
+    lines.push_str("{\"meta\":{\"env\":\"prod\",\"source\":\"edge\"},\"payload\":{\"user\":{\"handle\":\"u1\"},\"metrics\":{\"score\":400,\"flags\":0},\"secret_code\":\"77777\"}}\n")
+    // 11: u2 WAS evicted by #9 -> emitted again! (score=500 -> "apex")
+    lines.push_str("{\"meta\":{\"env\":\"prod\",\"source\":\"edge\"},\"payload\":{\"user\":{\"handle\":\"u2\"},\"metrics\":{\"score\":500,\"flags\":0},\"secret_code\":\"ZZZ42\"}}\n")
+
+    let input_s = lines.to_str()?
+    let (out, st) = provide { std.tasks.Tasks.Deterministic } {
+        run_in_mem_lines(SYNTH_CONFIG, input_s, 1u64, 4096u64)?
+    }
+    assert st.lines_read == 11u64
+    assert st.dropped_filter == 4u64
+    assert st.dropped_dedup == 2u64
+    assert st.events_emitted == 5u64
+
+    let h_u1 = hex_sha256_ref("u1")
+    let h_u2 = hex_sha256_ref("u2")
+    let h_u3 = hex_sha256_ref("u3")
+    let h_u4 = hex_sha256_ref("u4")
+
+    let out_lines = out.trim().split("\n")
+    assert out_lines.len() == 5u64
+    assert out_lines[0u64] == "{\"env\":\"prod\",\"handle_hash\":\"$h_u1\",\"masked_code\":\"MASK:ab\",\"score\":-10,\"bucket\":\"neg\"}"
+    assert out_lines[1u64] == "{\"env\":\"prod\",\"handle_hash\":\"$h_u2\",\"masked_code\":\"MASK:cdef\",\"score\":150,\"bucket\":\"mid\"}"
+    assert out_lines[2u64] == "{\"env\":\"prod\",\"handle_hash\":\"$h_u3\",\"masked_code\":\"MASK:XYZ9\",\"score\":350,\"bucket\":\"apex\"}"
+    assert out_lines[3u64] == "{\"env\":\"prod\",\"handle_hash\":\"$h_u4\",\"masked_code\":\"MASK:0001\",\"score\":50,\"bucket\":\"low\"}"
+    assert out_lines[4u64] == "{\"env\":\"prod\",\"handle_hash\":\"$h_u2\",\"masked_code\":\"MASK:ZZ42\",\"score\":500,\"bucket\":\"apex\"}"
+}
+
+test "alternate config executes custom thresholds, prefix, and tier tags" {
+    let ev1 = "{\"op\":\"c\",\"source\":{\"table\":\"orders\"},\"after\":{\"id\":7,\"amount_cents\":250000,\"email\":\"vip@example.com\",\"ssn\":\"111-22-9876\"}}\n"
+    let ev2 = "{\"op\":\"c\",\"source\":{\"table\":\"orders\"},\"after\":{\"id\":8,\"amount_cents\":75000,\"email\":\"hi@example.com\",\"ssn\":\"111-22-5432\"}}\n"
+    let ev3 = "{\"op\":\"u\",\"source\":{\"table\":\"orders\"},\"after\":{\"id\":9,\"amount_cents\":250000,\"email\":\"skip@example.com\",\"ssn\":\"111-22-0000\"}}\n"
+    let ev4 = "{\"op\":\"c\",\"source\":{\"table\":\"orders\"},\"after\":{\"id\":10,\"amount_cents\":49999,\"email\":\"low@example.com\",\"ssn\":\"111-22-0000\"}}\n"
+    let all = std.bytes.Bytes.new()
+    all.push_str(ev1)
+    all.push_str(ev2)
+    all.push_str(ev3)
+    all.push_str(ev4)
+    let (out, st) = provide { std.tasks.Tasks.Deterministic } {
+        run_in_mem_lines(ALT_CONFIG_INLINE, all.to_str()?, 1u64, 4096u64)?
+    }
+    assert st.events_emitted == 2u64
+    assert st.dropped_filter == 2u64
+    let lines = out.trim().split("\n")
+    let h1 = hex_sha256_ref("vip@example.com")
+    let h2 = hex_sha256_ref("hi@example.com")
+    assert lines[0u64] == "{\"amt\":250000,\"mail_h\":\"$h1\",\"ssn_m\":\"XXX-XX-9876\",\"rank\":\"vip\"}"
+    assert lines[1u64] == "{\"amt\":75000,\"mail_h\":\"$h2\",\"ssn_m\":\"XXX-XX-5432\",\"rank\":\"high\"}"
+}
+
+test "adversarial JSON escapes, unicode surrogates, escaped keys, long dedup keys, and invalid JSON rejection" {
+    // Escaped key "\u006fp" == "op", escaped string value with quote + newline + surrogate pair,
+    // and > 40-byte dedup key exercising LRU overflow map!
+    let long_table = "very_long_partitioned_table_name_exceeding_forty_bytes_0123456789"
+    let ev = "  { \"after\" : { \"amount_cents\" : 60000 , \"email\" : \"a\\\"b\\nc\\u0041\" , \"ssn\" : \"12-34\\u00356\" , \"id\" : 42 } , \"\\u006fp\" : \"c\" , \"source\" : { \"table\" : \"$long_table\" } }  \n"
+    let dup_ev = "{\"op\":\"c\",\"source\":{\"table\":\"$long_table\"},\"after\":{\"id\":42,\"amount_cents\":60000,\"email\":\"other\",\"ssn\":\"9999\"}}\n"
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(ev)
+    buf.push_str(dup_ev)
+    let (out, st) = provide { std.tasks.Tasks.Deterministic } {
+        run_in_mem_lines(ALT_CONFIG_INLINE, buf.to_str()?, 1u64, 4096u64)?
+    }
+    assert st.lines_read == 2u64
+    assert st.events_emitted == 1u64
+    assert st.dropped_dedup == 1u64
+    let expected_mail_h = hex_sha256_ref("a\"b\ncA")
+    assert out.contains("\"mail_h\":\"$expected_mail_h\"")
+    assert out.contains("\"ssn_m\":\"XXX-XX-3456\"")
+
+    // Invalid JSON must fail cleanly (never silently accept garbage)
+    let cb: [u8] = ALT_CONFIG_INLINE
+    let plan = compile_plan(cb)?
+    let sc = ScanScratch.new(plan.num_slots)
+    let bad_inputs: Vec<str> = [
+        "{\"op\":\"c\",}",
+        "{\"op\":01}",
+        "{\"op\":\"unterminated",
+        "{\"op\":\"c\"} trailing",
+        "{\"op\":tru}",
+        "{\"op\":\"\\x20\"}",
+    ]
+    for bad in bad_inputs {
+        let bb: [u8] = bad
+        let rejected = try {
+            let _ = scan_line(bb, plan, mut sc)?
+            false
+        } catch {
+            ScanError { .. } => true
+        }
+        assert rejected
+    }
+}
+
+test "1-thread and 4-thread produce byte-for-byte identical output across chunk and worker boundaries" {
+    let buf = std.bytes.Bytes.with_capacity(131_072u64)
+    // Generate ~150 KiB (~1,000 lines) with intentional duplicates crossing 40 KiB chunks & 4 worker slices
+    for i in 0..1000 {
+        let id = if i > 20 && (i % 7 == 0) { i - 19 } else { i + 1 }
+        let op = if i % 11 == 0 { "u" } else { "c" }
+        let amt = 45_000i64 + ((i % 200).to_i64() * 1500i64)
+        let line = "{\"op\":\"$op\",\"source\":{\"table\":\"tbl_${i % 4}\"},\"after\":{\"id\":$id,\"amount_cents\":$amt,\"email\":\"user_${id}@example.org\",\"ssn\":\"123-45-${1000 + (i % 9000)}\",\"pad\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}}\n"
+        buf.push_str(line)
+    }
+    let input_s = buf.to_str()?
+    let (out1, st1) = provide { std.tasks.PoolTasks } {
+        run_in_mem_lines(ALT_CONFIG_INLINE, input_s, 1u64, 40_960u64)?
+    }
+    let (out4, st4) = provide { std.tasks.PoolTasks } {
+        run_in_mem_lines(ALT_CONFIG_INLINE, input_s, 4u64, 40_960u64)?
+    }
+    assert st1.lines_read == 1000u64
+    assert st1.lines_read == st4.lines_read
+    assert st1.events_emitted == st4.events_emitted
+    assert st1.dropped_filter == st4.dropped_filter
+    assert st1.dropped_dedup == st4.dropped_dedup
+    assert out1 == out4
+}
+
+test "stdin and stdout streaming mode works end-to-end" {
+    let cb: [u8] = ALT_CONFIG_INLINE
+    let plan = compile_plan(cb)?
+    let ev = "{\"op\":\"c\",\"source\":{\"table\":\"orders\"},\"after\":{\"id\":1,\"amount_cents\":99000,\"email\":\"pipe@example.com\",\"ssn\":\"000-00-4321\"}}\n"
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text(ev)
+        let rcfg = RunConfig {
+            input_path: "-",
+            output_path: "-",
+            threads: 1u64,
+            checkpoint_path: .None,
+            chunk_bytes: 4096u64,
+        }
+        let st = run_pipeline(rcfg, plan)?
+        assert st.events_emitted == 1u64
+        let got = std.sys.Stdio.CaptureControl.stdout_text()?
+        let h = hex_sha256_ref("pipe@example.com")
+        assert got == "{\"amt\":99000,\"mail_h\":\"$h\",\"ssn_m\":\"XXX-XX-4321\",\"rank\":\"high\"}\n"
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn steady_state_event_zero_alloc(
+    line: [u8],
+    plan: PipelinePlan,
+    mut sc: ScanScratch,
+    mut key_buf: std.bytes.Bytes,
+    mut lru: DedupLru,
+    mut out_buf: std.bytes.Bytes,
+) -> bool fails { ScanError } {
+    if !scan_line(line, plan, mut sc)? { return false }
+    if !eval_filters(line, plan, mut sc)? { return false }
+    key_buf.clear()
+    append_dedup_key(line, plan, mut sc, mut key_buf)?
+    let kv = key_buf.view_of()
+    let kh = std.hash.wyhash(kv, 0x9e3779b97f4a7c15u64)
+    if lru.check_and_insert(kv, kh) { return false }
+    out_buf.clear()
+    format_output_line(line, plan, mut sc, mut out_buf)?
+    out_buf.len() > 0u64
+}
+
+test "hot event processing path performs zero heap allocations and zero buffer copies" {
+    let cb: [u8] = ALT_CONFIG_INLINE
+    let plan = compile_plan(cb)?
+    let sc = ScanScratch.new(plan.num_slots)
+    let key_buf = std.bytes.Bytes.with_capacity(128u64)
+    let lru = DedupLru.new(16u64)
+    let out_buf = std.bytes.Bytes.with_capacity(4096u64)
+
+    let ev1 = "{\"op\":\"c\",\"source\":{\"table\":\"orders\"},\"after\":{\"id\":101,\"amount_cents\":250000,\"email\":\"zero@alloc.io\",\"ssn\":\"999-88-7766\"}}"
+    let ev2 = "{\"op\":\"c\",\"source\":{\"table\":\"orders\"},\"after\":{\"id\":102,\"amount_cents\":80000,\"email\":\"two@alloc.io\",\"ssn\":\"999-88-1122\"}}"
+    let b1: [u8] = ev1
+    let b2: [u8] = ev2
+    assert steady_state_event_zero_alloc(b1, plan, mut sc, mut key_buf, mut lru, mut out_buf)?
+    assert steady_state_event_zero_alloc(b2, plan, mut sc, mut key_buf, mut lru, mut out_buf)?
+    // Second occurrence of ev1 is deduplicated with 0 allocs too
+    assert !steady_state_event_zero_alloc(b1, plan, mut sc, mut key_buf, mut lru, mut out_buf)?
+}
+
+// ============================================================================
+// SimDisk + SimFs Exhaustive Crash-Cut & Fault-Injection Recovery Tests
+// ============================================================================
+
+priv const SIM_CKPT_DIR: str = "/ckpt"
+priv const SIM_CKPT_FILE: str = "/ckpt/checkpoint.bin"
+
+priv fn ckpt_v1() -> CheckpointState {
+    CheckpointState {
+        generation: 1u64,
+        byte_offset: 1024u64,
+        lines_read: 10u64,
+        events_emitted: 6u64,
+        dropped_filter: 3u64,
+        dropped_dedup: 1u64,
+        config_hash: 0x1234_5678_9abc_def0u64,
+    }
+}
+
+priv fn ckpt_v2() -> CheckpointState {
+    CheckpointState {
+        generation: 2u64,
+        byte_offset: 4096u64,
+        lines_read: 40u64,
+        events_emitted: 25u64,
+        dropped_filter: 11u64,
+        dropped_dedup: 4u64,
+        config_hash: 0x1234_5678_9abc_def0u64,
+    }
+}
+
+priv layer CkptCutSweepTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let path = resolve_checkpoint_path(SIM_CKPT_DIR)?
+        commit_checkpoint(path, ckpt_v1())?
+    }
+    fn run() fails { std.sys.IoError } {
+        commit_checkpoint(SIM_CKPT_FILE, ckpt_v2())?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let opt = try {
+            load_checkpoint(SIM_CKPT_FILE)?
+        } catch {
+            CheckpointError { .. } => return false
+            std.sys.IoError { .. } => return false
+        }
+        if opt is .Some(st) {
+            return st == ckpt_v1() || st == ckpt_v2()
+        }
+        false
+    }
+}
+
+test "SimDisk exhaustive cut_sweep proves atomic checkpoint never tears or loses committed offset" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, CkptCutSweepTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.passed()
+    assert sweep.edges() >= 4u64
+    let (bad_at, bad_before) = sweep.first_bad()
+    assert bad_at == 0u64 && !bad_before
+}
+
+test "SimDisk multi-seed crash, ENOSPC, EIO, and torn-write recovery on real run_pipeline checkpoint path" {
+    let cb: [u8] = ALT_CONFIG_INLINE
+    let plan = compile_plan(cb)?
+
+    let data_buf = std.bytes.Bytes.new()
+    for i in 0..40 {
+        data_buf.push_str("{\"op\":\"c\",\"source\":{\"table\":\"orders\"},\"after\":{\"id\":${i + 1},\"amount_cents\":60000,\"email\":\"u${i}@x.io\",\"ssn\":\"111-22-${1000 + i}\"}}\n")
+    }
+    let full_input = data_buf.to_str()?
+    let total_input_len = full_input.len()
+
+    // Test 1: ENOSPC mid-run preserves last durable checkpoint & resumes cleanly after space freed
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        std.sys.Fs.write_durable("/in.ndjson", full_input, std.os.SyncMode.Stable)?
+        let fb: [u8] = full_input
+        let nl_split = std.bytes.find_byte(fb, 2048u64, fb.len(), '\n')
+        let first_half = fb[0u64..nl_split + 1u64]
+        std.sys.Fs.write_durable("/in_part.ndjson", first_half, std.os.SyncMode.Stable)?
+        let st1 = run_pipeline_1t(RunConfig {
+            input_path: "/in_part.ndjson",
+            output_path: "/out.ndjson",
+            threads: 1u64,
+            checkpoint_path: .Some("/ckpt_dir"),
+            chunk_bytes: 512u64,
+        }, plan)?
+        assert st1.checkpoints_committed >= 2u64
+
+        let saved_before = load_checkpoint("/ckpt_dir/checkpoint.bin")?
+        let .Some(prev_ckpt) = saved_before else { assert false; return }
+        assert prev_ckpt.generation == st1.checkpoints_committed
+        assert prev_ckpt.byte_offset > 0u64
+
+        // Inject ENOSPC fault on a subsequent commit attempt -> must fail without corrupting prev_ckpt!
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 16u64 })
+        let enospc_failed = try {
+            let next_st = CheckpointState {
+                generation: prev_ckpt.generation + 1u64,
+                byte_offset: prev_ckpt.byte_offset + 512u64,
+                lines_read: prev_ckpt.lines_read + 4u64,
+                events_emitted: prev_ckpt.events_emitted + 4u64,
+                dropped_filter: 0u64,
+                dropped_dedup: 0u64,
+                config_hash: plan.config_hash,
+            }
+            commit_checkpoint("/ckpt_dir/checkpoint.bin", next_st)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert enospc_failed
+
+        // Clear faults & simulate power-loss crash -> previously committed checkpoint MUST survive intact!
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        std.sim.Disk.crash(1337u64)
+        let after_enospc = load_checkpoint("/ckpt_dir/checkpoint.bin")?
+        assert after_enospc == .Some(prev_ckpt)
+
+        // Resume real pipeline on the full file from prev_ckpt.byte_offset!
+        let st2 = run_pipeline_1t(RunConfig {
+            input_path: "/in.ndjson",
+            output_path: "/out.ndjson",
+            threads: 1u64,
+            checkpoint_path: .Some("/ckpt_dir"),
+            chunk_bytes: 1024u64,
+        }, plan)?
+        assert st2.resumed_from_offset == prev_ckpt.byte_offset
+        let final_ckpt = load_checkpoint("/ckpt_dir/checkpoint.bin")?
+        let .Some(fc) = final_ckpt else { assert false; return }
+        assert fc.byte_offset == total_input_len
+        assert fc.generation > prev_ckpt.generation
+    }
+
+    // Test 2: 16 power-loss seeds with subsector_tear + short_write_at during active checkpoint commits
+    for seed in 1..17 {
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            let path = resolve_checkpoint_path("/sckpt")?
+            let base = ckpt_v1()
+            commit_checkpoint(path, base)?
+
+            // Arm EIO + subsector_tear + short_write on next commit
+            std.sim.Env.disk_faults(std.sim.SimFsFaults {
+                eio_at: (seed % 4u64) + 1u64,
+                space: 0u64,
+                short_write_at: 1u64,
+                subsector_tear: true,
+            })
+            let _ = try {
+                commit_checkpoint(path, ckpt_v2())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            std.sim.Disk.crash(seed * 97u64)
+
+            let recovered = load_checkpoint(path)?
+            let .Some(rc) = recovered else { assert false; return }
+            assert rc == ckpt_v1() || rc == ckpt_v2()
+            assert rc.generation >= base.generation
+            assert rc.byte_offset >= base.byte_offset
+        }
+    }
+
+    // Test 3: Corrupted CRC32C byte is rejected by decode_checkpoint
+    let good = encode_checkpoint(ckpt_v1())
+    let tampered = good.clone()
+    tampered.set(20u64, tampered.byte(20u64) ^ 0xffu8)
+    let bad_crc = try {
+        let _ = decode_checkpoint(tampered.view_of())?
+        false
+    } catch {
+        CheckpointError { .. } => true
+    }
+    assert bad_crc
+}
+
+// ============================================================================
+// pkg/verify Exhaustive BFS Formal Model Check (Monotonicity & Dedup Safety)
+// ============================================================================
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct CdcModelState {
+    pub input_pos: u8
+    pub committed_pos: u8
+    pub committed_gen: u8
+    pub prev_committed_pos: u8
+    pub prev_committed_gen: u8
+    pub lru_mask: u8      // bitmask of keys currently resident in bounded LRU window (cap = 2)
+    pub lru_count: u8
+    pub double_emitted: bool
+    pub crashed: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum CdcModelAct {
+    ProcessUnique { key: u8 },
+    ProcessDup { key: u8 },
+    Commit,
+    Crash,
+    Recover,
+}
+
+@derive(Copy)
+pub struct CdcProtocolModel {
+    pub max_pos: u8
+    pub window_cap: u8
+    pub bug_non_monotonic: bool
+    pub bug_premature_commit: bool
+}
+
+impl verify.Named<CdcModelAct> for CdcProtocolModel {
+    fn action_name(_m: Self, a: CdcModelAct) -> str {
+        match a {
+            .ProcessUnique { key } => "process_unique_$key"
+            .ProcessDup { key } => "process_dup_$key"
+            .Commit => "commit_checkpoint"
+            .Crash => "power_loss_crash"
+            .Recover => "recover_from_checkpoint"
+        }
+    }
+}
+
+priv fn bit_u8(k: u8) -> u8 {
+    (1u32 << k.to_u32()).to_u8()
+}
+
+priv fn lru_evict_lowest(mask: u8) -> u8 {
+    // Deterministic eviction of lowest set bit when bounded window is full
+    let k: u8 = 0u8
+    while k < 4u8 {
+        let b = bit_u8(k)
+        if (mask & b) != 0u8 {
+            return mask & (~b)
+        }
+        k += 1u8
+    }
+    mask
+}
+
+impl verify.Model<CdcModelState, CdcModelAct> for CdcProtocolModel {
+    fn init(_m: Self, mut out: Vec<CdcModelState>) {
+        out.push(CdcModelState {
+            input_pos: 0u8,
+            committed_pos: 0u8,
+            committed_gen: 0u8,
+            prev_committed_pos: 0u8,
+            prev_committed_gen: 0u8,
+            lru_mask: 0u8,
+            lru_count: 0u8,
+            double_emitted: false,
+            crashed: false,
+        })
+    }
+
+    fn actions(m: Self, s: CdcModelState, mut out: Vec<CdcModelAct>) {
+        if s.crashed {
+            out.push(.Recover)
+            return
+        }
+        if s.input_pos < m.max_pos {
+            for k: u8 in 0..3 {
+                let b = bit_u8(k)
+                if (s.lru_mask & b) == 0u8 {
+                    out.push(.ProcessUnique { key: k })
+                } else {
+                    out.push(.ProcessDup { key: k })
+                }
+            }
+        }
+        if s.input_pos > s.committed_pos {
+            out.push(.Commit)
+        }
+        if m.bug_premature_commit && s.input_pos < m.max_pos {
+            out.push(.Commit)
+        }
+        out.push(.Crash)
+    }
+
+    fn step(m: Self, s: CdcModelState, a: CdcModelAct) -> Option<CdcModelState> {
+        match a {
+            .ProcessUnique { key } => {
+                if s.crashed || s.input_pos >= m.max_pos { return .None }
+                let b = bit_u8(key)
+                let next_mask = s.lru_mask
+                let next_cnt = s.lru_count
+                if next_cnt >= m.window_cap {
+                    next_mask = lru_evict_lowest(next_mask)
+                    next_cnt -= 1u8
+                }
+                next_mask = next_mask | b
+                next_cnt += 1u8
+                .Some(CdcModelState {
+                    input_pos: s.input_pos + 1u8,
+                    committed_pos: s.committed_pos,
+                    committed_gen: s.committed_gen,
+                    prev_committed_pos: s.committed_pos,
+                    prev_committed_gen: s.committed_gen,
+                    lru_mask: next_mask,
+                    lru_count: next_cnt,
+                    double_emitted: s.double_emitted,
+                    crashed: false,
+                })
+            }
+            .ProcessDup { key } => {
+                if s.crashed || s.input_pos >= m.max_pos { return .None }
+                let b = bit_u8(key)
+                // Must be deduplicated (never double-emitted) while present in window
+                let dbl = (s.lru_mask & b) == 0u8
+                .Some(CdcModelState {
+                    input_pos: s.input_pos + 1u8,
+                    committed_pos: s.committed_pos,
+                    committed_gen: s.committed_gen,
+                    prev_committed_pos: s.committed_pos,
+                    prev_committed_gen: s.committed_gen,
+                    lru_mask: s.lru_mask,
+                    lru_count: s.lru_count,
+                    double_emitted: s.double_emitted || dbl,
+                    crashed: false,
+                })
+            }
+            .Commit => {
+                if s.crashed { return .None }
+                let next_pos = if m.bug_premature_commit {
+                    s.input_pos + 1u8
+                } else {
+                    s.input_pos
+                }
+                let next_gen = if s.committed_gen < 250u8 { s.committed_gen + 1u8 } else { s.committed_gen }
+                .Some(CdcModelState {
+                    input_pos: s.input_pos,
+                    committed_pos: next_pos,
+                    committed_gen: next_gen,
+                    prev_committed_pos: s.committed_pos,
+                    prev_committed_gen: s.committed_gen,
+                    lru_mask: s.lru_mask,
+                    lru_count: s.lru_count,
+                    double_emitted: s.double_emitted,
+                    crashed: false,
+                })
+            }
+            .Crash => {
+                if s.crashed { return .None }
+                let next_cpos = if m.bug_non_monotonic && s.committed_pos > 0u8 {
+                    s.committed_pos - 1u8
+                } else {
+                    s.committed_pos
+                }
+                .Some(CdcModelState {
+                    input_pos: next_cpos,
+                    committed_pos: next_cpos,
+                    committed_gen: s.committed_gen,
+                    prev_committed_pos: s.committed_pos,
+                    prev_committed_gen: s.committed_gen,
+                    lru_mask: 0u8,
+                    lru_count: 0u8,
+                    double_emitted: s.double_emitted,
+                    crashed: true,
+                })
+            }
+            .Recover => {
+                if !s.crashed { return .None }
+                .Some(CdcModelState {
+                    input_pos: s.committed_pos,
+                    committed_pos: s.committed_pos,
+                    committed_gen: s.committed_gen,
+                    prev_committed_pos: s.committed_pos,
+                    prev_committed_gen: s.committed_gen,
+                    lru_mask: 0u8,
+                    lru_count: 0u8,
+                    double_emitted: s.double_emitted,
+                    crashed: false,
+                })
+            }
+        }
+    }
+
+    fn check(m: Self, s: CdcModelState, mut broken: Vec<verify.FailureId>) {
+        if s.committed_pos < s.prev_committed_pos {
+            broken.push(verify.FailureId.invariant("state", .Custom("checkpoint_offset_monotonic")))
+        }
+        if s.committed_gen < s.prev_committed_gen {
+            broken.push(verify.FailureId.invariant("state", .Custom("checkpoint_gen_monotonic")))
+        }
+        if s.committed_pos > s.input_pos {
+            broken.push(verify.FailureId.invariant("state", .Custom("checkpoint_prefix_durable")))
+        }
+        if s.lru_count > m.window_cap {
+            broken.push(verify.FailureId.invariant("state", .Custom("dedup_window_bounded")))
+        }
+        if s.double_emitted {
+            broken.push(verify.FailureId.invariant("state", .Custom("dedup_window_no_double_emit")))
+        }
+    }
+}
+
+test "pkg/verify exhaustive BFS proves checkpoint monotonicity and dedup-window safety across crashes" {
+    let sp = verify.spec<CdcProtocolModel, CdcModelState, CdcModelAct>(CdcProtocolModel {
+        max_pos: 5u8,
+        window_cap: 2u8,
+        bug_non_monotonic: false,
+        bug_premature_commit: false,
+    })
+    let found = sp.try_explore(verify.ExploreOptions {
+        name: "cdc_checkpoint_dedup_safety",
+        deadlock: false,
+    })
+    found.verdict.assert_proved()
+
+    // Fail-first mutation checks: verify MUST catch both non-monotonic rollback and premature commit bugs!
+    let mut1 = verify.spec<CdcProtocolModel, CdcModelState, CdcModelAct>(CdcProtocolModel {
+        max_pos: 4u8,
+        window_cap: 2u8,
+        bug_non_monotonic: true,
+        bug_premature_commit: false,
+    }).try_explore(verify.ExploreOptions { name: "mutant_non_monotonic", deadlock: false }).verdict
+
+    let mut2 = verify.spec<CdcProtocolModel, CdcModelState, CdcModelAct>(CdcProtocolModel {
+        max_pos: 4u8,
+        window_cap: 2u8,
+        bug_non_monotonic: false,
+        bug_premature_commit: true,
+    }).try_explore(verify.ExploreOptions { name: "mutant_premature_commit", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("non_monotonic_rollback", mut1, verify.BreakOptions {
+            op: .Some("state"),
+            kind: .Some(.Custom("checkpoint_offset_monotonic")),
+        }),
+        verify.breaks("premature_commit_past_input", mut2, verify.BreakOptions {
+            op: .Some("state"),
+            kind: .Some(.Custom("checkpoint_prefix_durable")),
+        }),
+    ])
+}

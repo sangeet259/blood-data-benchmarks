@@ -1,0 +1,6 @@
+Package {
+    name: "kafka_blood",
+    deps: [
+        Dep { name: "verify", source: .Blood },
+    ],
+}

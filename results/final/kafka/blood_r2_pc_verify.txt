@@ -1,0 +1,1 @@
+PASS: verified 1000 records on 127.0.0.1:9092 topic=verify-r2-pc offsets=[0..999] sha256=5496d34a2356591cc512c77f22e4758510f397279b17c634d7d99edf3578d798

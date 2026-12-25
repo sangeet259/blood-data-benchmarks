@@ -1,0 +1,18 @@
+{
+  "engine": "apache-kafka-4.4.0-filerecords-nosha256-fair",
+  "file_bytes": 269553125,
+  "warmup_iters": 2,
+  "bench_iters": 5,
+  "batches": 15625,
+  "records": 1000000,
+  "matched_records": 249909,
+  "key_bytes": 16000000,
+  "val_bytes": 243200000,
+  "tombstones": 50000,
+  "median_ms": 509.129,
+  "min_ms": 265.675,
+  "max_ms": 715.295,
+  "mb_per_sec": 504.91,
+  "vm_rss_mib": 357.98,
+  "vm_hwm_mib": 372.31
+}

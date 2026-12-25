@@ -1,0 +1,1205 @@
+namespace cdc_blood
+
+priv const MAX_JSON_DEPTH: u64 = 128u64
+
+pub struct ScanError {
+    pub msg: str
+    pub offset: u64
+}
+
+@derive(Copy, Eq)
+pub enum SlotKind {
+    Missing,
+    Null,
+    Bool,
+    Int,
+    Float,
+    Str,
+    Object,
+    Array,
+}
+
+@derive(Copy)
+pub struct SlotVal {
+    pub kind: SlotKind
+    pub start: u64
+    pub end: u64
+    pub int_val: i64
+    pub has_escape: bool
+    pub bool_val: bool
+}
+
+pub struct ScanScratch {
+    pub slots: Vec<SlotVal>
+    pub epochs: Vec<u32>
+    pub epoch: u32
+    pub key_tmp: std.bytes.Bytes
+    pub val_tmp: std.bytes.Bytes
+    pub val_tmp2: std.bytes.Bytes
+}
+
+priv fn empty_slot() -> SlotVal {
+    SlotVal {
+        kind: .Missing,
+        start: 0u64,
+        end: 0u64,
+        int_val: 0i64,
+        has_escape: false,
+        bool_val: false,
+    }
+}
+
+pub fn ScanScratch.new(num_slots: u64) -> ScanScratch {
+    ScanScratch {
+        slots: Vec.filled<SlotVal>(num_slots, empty_slot()),
+        epochs: Vec.filled<u32>(num_slots, 0u32),
+        epoch: 0u32,
+        key_tmp: std.bytes.Bytes.with_capacity(64u64),
+        val_tmp: std.bytes.Bytes.with_capacity(128u64),
+        val_tmp2: std.bytes.Bytes.with_capacity(128u64),
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn ScanScratch.reset(mut sc: ScanScratch) {
+    let next = sc.epoch + 1u32
+    if next == 0u32 {
+        for ep in mut sc.epochs {
+            ep = 0u32
+        }
+        sc.epoch = 1u32
+    } else {
+        sc.epoch = next
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn set_slot(mut sc: ScanScratch, slot: u32, val: SlotVal) {
+    let idx = slot.to_u64()
+    if idx < sc.slots.len() {
+        sc.slots[idx] = val
+        sc.epochs[idx] = sc.epoch
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn get_slot(sc: ScanScratch, slot: u32) -> SlotVal {
+    let idx = slot.to_u64()
+    if idx < sc.slots.len() && sc.epochs[idx] == sc.epoch {
+        sc.slots[idx]
+    } else {
+        empty_slot()
+    }
+}
+
+/// Inline AVX2 32-byte-per-iteration JSON string stop finder (matches `"`, `\`, `< 32`, `>= 128`).
+/// Stays completely inline in `%ymm` registers with zero cross-module calls!
+@inline(always)
+@overflow(wrap)
+priv fn stop_at_32(bytes: [u8], from: u64) -> u64 {
+    let n = bytes.len()
+    let i = from
+    let v32 = std.simd.u8x32.splat(32u8)
+    let v96 = std.simd.u8x32.splat(96u8)
+    let vq = std.simd.u8x32.splat(34u8)
+    let vbs = std.simd.u8x32.splat(92u8)
+    while n >= 32u64 && i <= n - 32u64 {
+        let x = std.simd.u8x32.load(bytes, i)
+        let m: u32 = ((std.simd.u8x32.wrapping_sub(x, v32) >= v96) | (x == vq) | (x == vbs)).bitmask()
+        if m != 0u32 {
+            return i + m.trailing_zeros().to_u64()
+        }
+        i += 32u64
+    }
+    while i < n {
+        let b = bytes[i]
+        if b == '"' || b == '\\' || b < 32u8 || b >= 128u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+@cold
+@overflow(wrap)
+priv fn skip_ws_slow(data: [u8], at: u64) -> u64 {
+    let n = data.len()
+    let i = at
+    while i < n {
+        let b = data[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn skip_ws(data: [u8], at: u64) -> u64 {
+    if at < data.len() && data[at] > 32u8 {
+        at
+    } else {
+        skip_ws_slow(data, at)
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn scan_str_slow(data: [u8], open_quote: u64, first_stop: u64) -> (u64, bool) fails { ScanError } {
+    let n = data.len()
+    let i = first_stop
+    let has_esc: bool = false
+    let non_ascii_start: u64 = open_quote + 1u64
+    let saw_non_ascii: bool = false
+    while i < n {
+        let b = data[i]
+        if b == '"' {
+            if saw_non_ascii {
+                try {
+                    std.bytes.validate_utf8(data[non_ascii_start..i])?
+                } catch {
+                    std.Malformed { .. } => fail ScanError { msg: "invalid UTF-8 in JSON string", offset: i }
+                }
+            }
+            return (i + 1u64, has_esc)
+        }
+        if b == '\\' {
+            if saw_non_ascii {
+                try {
+                    std.bytes.validate_utf8(data[non_ascii_start..i])?
+                } catch {
+                    std.Malformed { .. } => fail ScanError { msg: "invalid UTF-8 in JSON string", offset: i }
+                }
+                saw_non_ascii = false
+            }
+            has_esc = true
+            let opt = std.json.decode_escape_at(data, i, std.json.Surrogates.Reject)
+            let .Some(dec) = opt else {
+                fail ScanError { msg: "invalid JSON escape", offset: i }
+            }
+            i = dec.next
+            non_ascii_start = i
+            continue
+        }
+        if b < 32u8 {
+            fail ScanError { msg: "unescaped control byte in JSON string", offset: i }
+        }
+        if b >= 128u8 {
+            if !saw_non_ascii {
+                saw_non_ascii = true
+                non_ascii_start = i
+            }
+            i += 1u64
+            continue
+        }
+        i = stop_at_32(data, i + 1u64)
+    }
+    fail ScanError { msg: "unterminated JSON string", offset: open_quote }
+}
+
+/// Scans a JSON string starting at `data[at] == '"'`.
+/// Returns `(next_pos_after_closing_quote, has_escape)`.
+@inline(always)
+@overflow(wrap)
+priv fn scan_str(data: [u8], at: u64) -> (u64, bool) fails { ScanError } {
+    let n = data.len()
+    if at >= n || data[at] != '"' {
+        fail ScanError { msg: "expected JSON string", offset: at }
+    }
+    let stop = stop_at_32(data, at + 1u64)
+    if stop < n && data[stop] == '"' {
+        return (stop + 1u64, false)
+    }
+    scan_str_slow(data, at, stop)?
+}
+
+@cold
+@overflow(wrap)
+priv fn unescape_str_into(data: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) fails { ScanError } {
+    out.clear()
+    let i = start
+    while i < end {
+        let hit = std.bytes.find_byte(data, i, end, '\\')
+        if hit > i {
+            out.push_bytes(data[i..hit])
+        }
+        if hit >= end {
+            break
+        }
+        let opt = std.json.decode_escape_at(data[0u64..end], hit, std.json.Surrogates.Reject)
+        let .Some(dec) = opt else {
+            fail ScanError { msg: "invalid JSON escape during unescape", offset: hit }
+        }
+        let _ = out.push_scalar(dec.cp)
+        i = dec.next
+    }
+}
+
+/// Validates a JSON number at `at` and extracts `i64` in one fast pass.
+/// Uses a zero-overflow-branch inner loop for the first 18 digits!
+@inline
+@overflow(wrap)
+priv fn scan_number(data: [u8], at: u64) -> (u64, bool, i64) fails { ScanError } {
+    let n = data.len()
+    let i = at
+    if i >= n {
+        fail ScanError { msg: "unexpected EOF in number", offset: at }
+    }
+    let neg: bool = false
+    if data[i] == '-' {
+        neg = true
+        i += 1u64
+        if i >= n {
+            fail ScanError { msg: "dangling minus in number", offset: at }
+        }
+    }
+    let mag: u64 = 0u64
+    let fits: bool = true
+    let first = data[i]
+    if first == '0' {
+        i += 1u64
+    } else if first >= '1' && first <= '9' {
+        mag = (first - '0').to_u64()
+        i += 1u64
+        let dig_count: u64 = 1u64
+        while i < n {
+            let d = data[i]
+            if d < '0' || d > '9' {
+                break
+            }
+            let dig = (d - '0').to_u64()
+            if dig_count < 18u64 {
+                mag = mag * 10u64 + dig
+            } else if fits {
+                if mag > 922337203685477580u64 {
+                    fits = false
+                } else {
+                    let next_mag = mag * 10u64 + dig
+                    let max_mag = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+                    if next_mag > max_mag {
+                        fits = false
+                    } else {
+                        mag = next_mag
+                    }
+                }
+            }
+            dig_count += 1u64
+            i += 1u64
+        }
+    } else {
+        fail ScanError { msg: "invalid JSON number", offset: i }
+    }
+
+    let is_int = fits
+    if i < n && (data[i] == '.' || data[i] == 'e' || data[i] == 'E') {
+        is_int = false
+        if data[i] == '.' {
+            i += 1u64
+            if i >= n || data[i] < '0' || data[i] > '9' {
+                fail ScanError { msg: "missing fraction digits in number", offset: i }
+            }
+            i += 1u64
+            while i < n && data[i] >= '0' && data[i] <= '9' {
+                i += 1u64
+            }
+        }
+        if i < n && (data[i] == 'e' || data[i] == 'E') {
+            i += 1u64
+            if i < n && (data[i] == '+' || data[i] == '-') {
+                i += 1u64
+            }
+            if i >= n || data[i] < '0' || data[i] > '9' {
+                fail ScanError { msg: "missing exponent digits in number", offset: i }
+            }
+            i += 1u64
+            while i < n && data[i] >= '0' && data[i] <= '9' {
+                i += 1u64
+            }
+        }
+    }
+    let val: i64 = if is_int {
+        if neg {
+            (0u64 - mag).to_i64()
+        } else {
+            mag.to_i64()
+        }
+    } else {
+        0i64
+    }
+    (i, is_int, val)
+}
+
+@inline
+@overflow(wrap)
+priv fn scan_literal_null(data: [u8], at: u64) -> u64 fails { ScanError } {
+    if at + 4u64 <= data.len()
+        && std.bytes.load_u32_le(data, at) == 0x6c6c756eu32 {
+        return at + 4u64
+    }
+    fail ScanError { msg: "invalid literal (expected null)", offset: at }
+}
+
+@inline
+@overflow(wrap)
+priv fn scan_literal_true(data: [u8], at: u64) -> u64 fails { ScanError } {
+    if at + 4u64 <= data.len()
+        && std.bytes.load_u32_le(data, at) == 0x65757274u32 {
+        return at + 4u64
+    }
+    fail ScanError { msg: "invalid literal (expected true)", offset: at }
+}
+
+@inline
+@overflow(wrap)
+priv fn scan_literal_false(data: [u8], at: u64) -> u64 fails { ScanError } {
+    if at + 5u64 <= data.len()
+        && std.bytes.load_u32_le(data, at) == 0x736c6166u32
+        && data[at + 4u64] == 'e' {
+        return at + 5u64
+    }
+    fail ScanError { msg: "invalid literal (expected false)", offset: at }
+}
+
+/// Strictly validates and skips any JSON value starting at `at`, iteratively (zero recursion!).
+@inline(never)
+@overflow(wrap)
+priv fn skip_container(data: [u8], start_at: u64, base_depth: u64) -> u64 fails { ScanError } {
+    let n = data.len()
+    let stack: [u8; 128] = [0u8; 128] // 0 = Object, 1 = Array
+    let sp: u64 = 0u64
+    let pos = start_at
+
+    // Enter initial container
+    if base_depth >= MAX_JSON_DEPTH {
+        fail ScanError { msg: "JSON nesting depth exceeded", offset: pos }
+    }
+    let init_kind: u8 = if data[pos] == '{' { 0u8 } else { 1u8 }
+    stack[0u64] = init_kind
+    sp = 1u64
+    pos = skip_ws(data, pos + 1u64)
+
+    // Check empty initial container
+    if pos < n {
+        if init_kind == 0u8 && data[pos] == '}' { return pos + 1u64 }
+        if init_kind == 1u8 && data[pos] == ']' { return pos + 1u64 }
+    }
+
+    loop {
+        if pos >= n {
+            fail ScanError { msg: "unterminated JSON container", offset: pos }
+        }
+        let cur_kind = stack[(sp - 1u64) & 127u64]
+        if cur_kind == 0u8 {
+            // Object member: "key" : value
+            let (after_k, _) = scan_str(data, pos)?
+            pos = skip_ws(data, after_k)
+            if pos >= n || data[pos] != ':' {
+                fail ScanError { msg: "expected ':' in object", offset: pos }
+            }
+            pos = skip_ws(data, pos + 1u64)
+            if pos >= n {
+                fail ScanError { msg: "unexpected EOF after ':'", offset: pos }
+            }
+        }
+
+        // Parse/skip value at `pos`
+        let b = data[pos]
+        if b == '"' {
+            let (next, _) = scan_str(data, pos)?
+            pos = next
+        } else if b == '-' || (b >= '0' && b <= '9') {
+            let (next, _, _) = scan_number(data, pos)?
+            pos = next
+        } else if b == '{' || b == '[' {
+            let new_kind: u8 = if b == '{' { 0u8 } else { 1u8 }
+            pos = skip_ws(data, pos + 1u64)
+            if pos < n && ((new_kind == 0u8 && data[pos] == '}') || (new_kind == 1u8 && data[pos] == ']')) {
+                pos += 1u64
+            } else {
+                if base_depth + sp >= MAX_JSON_DEPTH {
+                    fail ScanError { msg: "JSON nesting depth exceeded", offset: pos }
+                }
+                stack[sp & 127u64] = new_kind
+                sp += 1u64
+                continue
+            }
+        } else if b == 'n' {
+            pos = scan_literal_null(data, pos)?
+        } else if b == 't' {
+            pos = scan_literal_true(data, pos)?
+        } else if b == 'f' {
+            pos = scan_literal_false(data, pos)?
+        } else {
+            fail ScanError { msg: "unexpected byte in JSON value", offset: pos }
+        }
+
+        // After value: handle `,` or closing `}` / `]` popping nested frames
+        loop {
+            pos = skip_ws(data, pos)
+            if pos >= n {
+                fail ScanError { msg: "unterminated JSON container", offset: pos }
+            }
+            let delim = data[pos]
+            if delim == ',' {
+                pos = skip_ws(data, pos + 1u64)
+                break
+            }
+            let top_k = stack[(sp - 1u64) & 127u64]
+            if (top_k == 0u8 && delim == '}') || (top_k == 1u8 && delim == ']') {
+                pos += 1u64
+                sp -= 1u64
+                if sp == 0u64 {
+                    return pos
+                }
+            } else {
+                fail ScanError { msg: "expected ',' or closing delimiter", offset: pos }
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn skip_value(data: [u8], at: u64, depth: u64) -> u64 fails { ScanError } {
+    if at >= data.len() {
+        fail ScanError { msg: "unexpected EOF expecting JSON value", offset: at }
+    }
+    let b = data[at]
+    if b == '"' {
+        let (next, _) = scan_str(data, at)?
+        return next
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let (next, _, _) = scan_number(data, at)?
+        return next
+    }
+    if b == '{' || b == '[' {
+        return skip_container(data, at, depth)?
+    }
+    if b == 'n' { return scan_literal_null(data, at)? }
+    if b == 't' { return scan_literal_true(data, at)? }
+    if b == 'f' { return scan_literal_false(data, at)? }
+    fail ScanError { msg: "unexpected byte in JSON value", offset: at }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slice_eq(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
+    if a_off > a.len() || a.len() - a_off < len || b_off > b.len() || b.len() - b_off < len {
+        return false
+    }
+    let i: u64 = 0u64
+    while len - i >= 8u64 {
+        if std.bytes.load_u64_le(a, a_off + i) != std.bytes.load_u64_le(b, b_off + i) {
+            return false
+        }
+        i += 8u64
+    }
+    while i < len {
+        if a[a_off + i] != b[b_off + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// O(1) open-addressed key lookup against a compiled Path Trie node.
+/// Uses 1 multiply hash + 1 `u64` word comparison for keys <= 8B, rejecting unreferenced keys in ~3 cycles!
+@inline(always)
+@overflow(wrap)
+priv fn find_trie_child(plan: PipelinePlan, node: TrieNode, key: [u8], key_off: u64, key_len: u64) -> u32 {
+    if node.edge_start >= node.edge_end || key_len == 0u64 || key_off + key_len > key.len() {
+        return SLOT_NONE
+    }
+    let fb = key[key_off]
+    let lb = key[key_off + key_len - 1u64]
+    let ht_off = node.ht_off.to_u64()
+    let ht_mask = node.ht_mask.to_u64()
+    let ht = plan.edge_ht.view_of()
+    let edges = plan.edges.view_of()
+    let ek = plan.edge_keys.view_of()
+    let slot = trie_key_hash(key_len, fb, lb) & ht_mask
+    let hlen = ht.len()
+    let elen = edges.len()
+
+    loop {
+        let idx = ht_off + slot
+        if idx >= hlen { return SLOT_NONE }
+        let ei = ht[idx]
+        if ei == EDGE_NONE {
+            return SLOT_NONE
+        }
+        let eu = ei.to_u64()
+        if eu < elen {
+            let edge = edges[eu]
+            if edge.key_len.to_u64() == key_len {
+                if key_len <= 8u64 {
+                    // Single u64 word check when 8 bytes are readable from key, else pack_word0_slice
+                    let w: u64 = if key_len == 8u64 {
+                        std.bytes.load_u64_le(key, key_off)
+                    } else if key.len() - key_off >= 8u64 {
+                        let mask_w = (1u64 << (key_len * 8u64)) - 1u64
+                        std.bytes.load_u64_le(key, key_off) & mask_w
+                    } else {
+                        pack_word0_slice(key, key_off, key_len)
+                    }
+                    if w == edge.key_word0 {
+                        return edge.child
+                    }
+                } else {
+                    if std.bytes.load_u64_le(key, key_off) == edge.key_word0
+                        && slice_eq(key, key_off + 8u64, ek, edge.key_off.to_u64() + 8u64, key_len - 8u64) {
+                        return edge.child
+                    }
+                }
+            }
+        }
+        slot = (slot + 1u64) & ht_mask
+    }
+}
+
+/// Single-pass RFC 8259 validating object walk guided by the compiled Path Trie.
+@overflow(wrap)
+priv fn scan_object(
+    data: [u8],
+    at: u64,
+    node_id: u32,
+    depth: u64,
+    plan: PipelinePlan,
+    mut sc: ScanScratch,
+) -> u64 fails { ScanError } {
+    if depth > MAX_JSON_DEPTH {
+        fail ScanError { msg: "JSON nesting depth exceeded", offset: at }
+    }
+    let n = data.len()
+    if at >= n || data[at] != '{' {
+        fail ScanError { msg: "expected JSON object", offset: at }
+    }
+    let node = plan.nodes[node_id.to_u64()]
+    if node.slot_id != SLOT_NONE {
+        set_slot(mut sc, node.slot_id, SlotVal {
+            kind: .Object,
+            start: at,
+            end: at,
+            int_val: 0i64,
+            has_escape: false,
+            bool_val: false,
+        })
+    }
+
+    let pos = skip_ws(data, at + 1u64)
+    if pos < n && data[pos] == '}' {
+        return pos + 1u64
+    }
+    loop {
+        let k_open = pos
+        let (after_k, k_esc) = scan_str(data, k_open)?
+        let k_start = k_open + 1u64
+        let k_end = after_k - 1u64
+
+        pos = skip_ws(data, after_k)
+        if pos >= n || data[pos] != ':' {
+            fail ScanError { msg: "expected ':' after key", offset: pos }
+        }
+        pos = skip_ws(data, pos + 1u64)
+        if pos >= n {
+            fail ScanError { msg: "unexpected EOF after ':'", offset: pos }
+        }
+
+        let child_id: u32 = if !k_esc {
+            find_trie_child(plan, node, data, k_start, k_end - k_start)
+        } else {
+            unescape_str_into(data, k_start, k_end, mut sc.key_tmp)?
+            let kv = sc.key_tmp.view_of()
+            find_trie_child(plan, node, kv, 0u64, kv.len())
+        }
+
+        if child_id == SLOT_NONE {
+            pos = skip_value(data, pos, depth + 1u64)?
+        } else {
+            let child = plan.nodes[child_id.to_u64()]
+            let vb = data[pos]
+            if vb == '{' {
+                if child.edge_start < child.edge_end {
+                    pos = scan_object(data, pos, child_id, depth + 1u64, plan, mut sc)?
+                } else {
+                    let v_start = pos
+                    pos = skip_container(data, pos, depth + 1u64)?
+                    if child.slot_id != SLOT_NONE {
+                        set_slot(mut sc, child.slot_id, SlotVal {
+                            kind: .Object,
+                            start: v_start,
+                            end: pos,
+                            int_val: 0i64,
+                            has_escape: false,
+                            bool_val: false,
+                        })
+                    }
+                }
+            } else if vb == '"' {
+                let v_open = pos
+                let (v_next, v_esc) = scan_str(data, v_open)?
+                pos = v_next
+                if child.slot_id != SLOT_NONE {
+                    set_slot(mut sc, child.slot_id, SlotVal {
+                        kind: .Str,
+                        start: v_open + 1u64,
+                        end: v_next - 1u64,
+                        int_val: 0i64,
+                        has_escape: v_esc,
+                        bool_val: false,
+                    })
+                }
+            } else if vb == '-' || (vb >= '0' && vb <= '9') {
+                let v_start = pos
+                let (v_next, is_int, iv) = scan_number(data, pos)?
+                pos = v_next
+                if child.slot_id != SLOT_NONE {
+                    set_slot(mut sc, child.slot_id, SlotVal {
+                        kind: if is_int { .Int } else { .Float },
+                        start: v_start,
+                        end: v_next,
+                        int_val: iv,
+                        has_escape: false,
+                        bool_val: false,
+                    })
+                }
+            } else if vb == 'n' {
+                let v_start = pos
+                pos = scan_literal_null(data, pos)?
+                if child.slot_id != SLOT_NONE {
+                    set_slot(mut sc, child.slot_id, SlotVal {
+                        kind: .Null,
+                        start: v_start,
+                        end: pos,
+                        int_val: 0i64,
+                        has_escape: false,
+                        bool_val: false,
+                    })
+                }
+            } else if vb == 't' {
+                let v_start = pos
+                pos = scan_literal_true(data, pos)?
+                if child.slot_id != SLOT_NONE {
+                    set_slot(mut sc, child.slot_id, SlotVal {
+                        kind: .Bool,
+                        start: v_start,
+                        end: pos,
+                        int_val: 0i64,
+                        has_escape: false,
+                        bool_val: true,
+                    })
+                }
+            } else if vb == 'f' {
+                let v_start = pos
+                pos = scan_literal_false(data, pos)?
+                if child.slot_id != SLOT_NONE {
+                    set_slot(mut sc, child.slot_id, SlotVal {
+                        kind: .Bool,
+                        start: v_start,
+                        end: pos,
+                        int_val: 0i64,
+                        has_escape: false,
+                        bool_val: false,
+                    })
+                }
+            } else if vb == '[' {
+                let v_start = pos
+                pos = skip_container(data, pos, depth + 1u64)?
+                if child.slot_id != SLOT_NONE {
+                    set_slot(mut sc, child.slot_id, SlotVal {
+                        kind: .Array,
+                        start: v_start,
+                        end: pos,
+                        int_val: 0i64,
+                        has_escape: false,
+                        bool_val: false,
+                    })
+                }
+            } else {
+                fail ScanError { msg: "unexpected JSON value byte", offset: pos }
+            }
+        }
+
+        pos = skip_ws(data, pos)
+        if pos >= n {
+            fail ScanError { msg: "unterminated JSON object", offset: pos }
+        }
+        if data[pos] == ',' {
+            pos = skip_ws(data, pos + 1u64)
+        } else if data[pos] == '}' {
+            return pos + 1u64
+        } else {
+            fail ScanError { msg: "expected ',' or '}' in object", offset: pos }
+        }
+    }
+}
+
+/// Validates and scans one NDJSON line into `sc.slots`.
+/// Returns `false` for blank/whitespace-only lines, `true` for a valid JSON object record.
+@overflow(wrap)
+pub fn scan_line(line: [u8], plan: PipelinePlan, mut sc: ScanScratch) -> bool fails { ScanError } {
+    let pos = skip_ws(line, 0u64)
+    if pos >= line.len() {
+        return false
+    }
+    sc.reset()
+    let after = scan_object(line, pos, 0u32, 0u64, plan, mut sc)?
+    let tail = skip_ws(line, after)
+    if tail != line.len() {
+        fail ScanError { msg: "trailing garbage after JSON object", offset: tail }
+    }
+    true
+}
+
+/// Evaluates all AND-ed filters in `plan.filters` against the currently scanned slots.
+@overflow(wrap)
+pub fn eval_filters(line: [u8], plan: PipelinePlan, mut sc: ScanScratch) -> bool fails { ScanError } {
+    let filters = plan.filters.view_of()
+    let pool = plan.str_pool.view_of()
+    let fi: u64 = 0u64
+    let nf = filters.len()
+    while fi < nf {
+        let f = filters[fi]
+        let sv = get_slot(sc, f.slot)
+        match f.kind {
+            .NotNull => {
+                if sv.kind == .Missing || sv.kind == .Null {
+                    return false
+                }
+            }
+            .EqStr => {
+                if sv.kind != .Str {
+                    return false
+                }
+                if !sv.has_escape {
+                    let slen = sv.end - sv.start
+                    if slen != f.str_len.to_u64() {
+                        return false
+                    }
+                    if !slice_eq(line, sv.start, pool, f.str_off.to_u64(), slen) {
+                        return false
+                    }
+                } else {
+                    unescape_str_into(line, sv.start, sv.end, mut sc.val_tmp)?
+                    let v = sc.val_tmp.view_of()
+                    if v.len() != f.str_len.to_u64() || !slice_eq(v, 0u64, pool, f.str_off.to_u64(), v.len()) {
+                        return false
+                    }
+                }
+            }
+            .NeqStr => {
+                if sv.kind != .Str {
+                    return false
+                }
+                if !sv.has_escape {
+                    let slen = sv.end - sv.start
+                    if slen == f.str_len.to_u64() && slice_eq(line, sv.start, pool, f.str_off.to_u64(), slen) {
+                        return false
+                    }
+                } else {
+                    unescape_str_into(line, sv.start, sv.end, mut sc.val_tmp)?
+                    let v = sc.val_tmp.view_of()
+                    if v.len() == f.str_len.to_u64() && slice_eq(v, 0u64, pool, f.str_off.to_u64(), v.len()) {
+                        return false
+                    }
+                }
+            }
+            .GteI64 => {
+                if sv.kind != .Int || sv.int_val < f.int_val {
+                    return false
+                }
+            }
+            .GtI64 => {
+                if sv.kind != .Int || sv.int_val <= f.int_val {
+                    return false
+                }
+            }
+            .LteI64 => {
+                if sv.kind != .Int || sv.int_val > f.int_val {
+                    return false
+                }
+            }
+            .LtI64 => {
+                if sv.kind != .Int || sv.int_val >= f.int_val {
+                    return false
+                }
+            }
+            .EqI64 => {
+                if sv.kind != .Int || sv.int_val != f.int_val {
+                    return false
+                }
+            }
+            .NeqI64 => {
+                if sv.kind != .Int || sv.int_val == f.int_val {
+                    return false
+                }
+            }
+        }
+        fi += 1u64
+    }
+    true
+}
+
+/// Appends the runtime-configured dedup composite key onto `out_key`.
+@overflow(wrap)
+pub fn append_dedup_key(
+    line: [u8],
+    plan: PipelinePlan,
+    mut sc: ScanScratch,
+    mut out_key: std.bytes.Bytes,
+) fails { ScanError } {
+    let kslots = plan.dedupe.key_slots.view_of()
+    let pool = plan.str_pool.view_of()
+    let sep_off = plan.dedupe.sep_off.to_u64()
+    let sep_len = plan.dedupe.sep_len.to_u64()
+    let nk = kslots.len()
+    let ki: u64 = 0u64
+    while ki < nk {
+        if ki > 0u64 && sep_len > 0u64 {
+            out_key.push_bytes(pool[sep_off..sep_off + sep_len])
+        }
+        let sv = get_slot(sc, kslots[ki])
+        match sv.kind {
+            .Str => {
+                if !sv.has_escape {
+                    out_key.push_bytes(line[sv.start..sv.end])
+                } else {
+                    unescape_str_into(line, sv.start, sv.end, mut sc.val_tmp)?
+                    out_key.push_bytes(sc.val_tmp.view_of())
+                }
+            }
+            .Int | .Float | .Bool => {
+                out_key.push_bytes(line[sv.start..sv.end])
+            }
+            .Null => {
+                out_key.push_str("null")
+            }
+            .Missing | .Object | .Array => {}
+        }
+        ki += 1u64
+    }
+}
+
+priv const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+priv const DEC_PAIRS: [u8; 200] = [
+    '0','0','0','1','0','2','0','3','0','4','0','5','0','6','0','7','0','8','0','9',
+    '1','0','1','1','1','2','1','3','1','4','1','5','1','6','1','7','1','8','1','9',
+    '2','0','2','1','2','2','2','3','2','4','2','5','2','6','2','7','2','8','2','9',
+    '3','0','3','1','3','2','3','3','3','4','3','5','3','6','3','7','3','8','3','9',
+    '4','0','4','1','4','2','4','3','4','4','4','5','4','6','4','7','4','8','4','9',
+    '5','0','5','1','5','2','5','3','5','4','5','5','5','6','5','7','5','8','5','9',
+    '6','0','6','1','6','2','6','3','6','4','6','5','6','6','6','7','6','8','6','9',
+    '7','0','7','1','7','2','7','3','7','4','7','5','7','6','7','7','7','8','7','9',
+    '8','0','8','1','8','2','8','3','8','4','8','5','8','6','8','7','8','8','8','9',
+    '9','0','9','1','9','2','9','3','9','4','9','5','9','6','9','7','9','8','9','9',
+]
+
+@inline
+@overflow(wrap)
+priv fn spare_push_i64(mut w: std.bytes.SpareWriter, v: i64) {
+    let tmp: [u8; 24] = [0u8; 24]
+    let p: u64 = 24u64
+    let neg: bool = v < 0i64
+    let u: u64 = if neg { 0u64 - v.to_u64() } else { v.to_u64() }
+    while u >= 100u64 {
+        let r: u64 = (u % 100u64) * 2u64
+        u = u / 100u64
+        p -= 2u64
+        tmp[p] = DEC_PAIRS[r]
+        tmp[p + 1u64] = DEC_PAIRS[r + 1u64]
+    }
+    if u >= 10u64 {
+        let r: u64 = u * 2u64
+        p -= 2u64
+        tmp[p] = DEC_PAIRS[r]
+        tmp[p + 1u64] = DEC_PAIRS[r + 1u64]
+    } else {
+        p -= 1u64
+        tmp[p] = '0' + u.to_u8()
+    }
+    if neg {
+        p -= 1u64
+        tmp[p] = '-'
+    }
+    w.push_bytes(tmp[p..24u64])
+}
+
+/// Out-of-line SHA-256 + hex helper so SHA-256 stack buffers never bloat `format_output_line`'s frame!
+@inline(never)
+@overflow(wrap)
+priv fn compute_sha256_hex_64(input: [u8], mut hex: [u8; 64]) {
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(input, mut digest)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = digest[i].to_u64()
+        hex[i * 2u64] = HEX_LOWER[(b >> 4u64) & 15u64]
+        hex[i * 2u64 + 1u64] = HEX_LOWER[b & 15u64]
+        i += 1u64
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn format_output_line_slow(
+    line: [u8],
+    plan: PipelinePlan,
+    mut sc: ScanScratch,
+    mut out: std.bytes.Bytes,
+) fails { ScanError } {
+    let outs = plan.outputs.view_of()
+    let pool = plan.str_pool.view_of()
+    let rules = plan.tier_rules.view_of()
+    let no = outs.len()
+    let oi: u64 = 0u64
+    while oi < no {
+        let o = outs[oi]
+        let po = o.prefix_off.to_u64()
+        let pl = o.prefix_len.to_u64()
+        out.push_bytes(pool[po..po + pl])
+        let sv = get_slot(sc, o.slot)
+        match o.kind {
+            .CopyStr => {
+                if sv.kind == .Str {
+                    if !sv.has_escape {
+                        out.push_byte('"')
+                        out.push_bytes(line[sv.start..sv.end])
+                        out.push_byte('"')
+                    } else {
+                        unescape_str_into(line, sv.start, sv.end, mut sc.val_tmp)?
+                        std.json.push_str_bytes(mut out, sc.val_tmp.view_of())
+                    }
+                } else if sv.kind == .Int || sv.kind == .Float || sv.kind == .Bool {
+                    out.push_byte('"')
+                    out.push_bytes(line[sv.start..sv.end])
+                    out.push_byte('"')
+                } else {
+                    out.push_str("\"\"")
+                }
+            }
+            .CopyI64 => {
+                if sv.kind == .Int {
+                    out.push_i64(sv.int_val)
+                } else {
+                    out.push_byte('0')
+                }
+            }
+            .Sha256Hex => {
+                let hex: [u8; 64] = [0u8; 64]
+                if sv.kind == .Str {
+                    if !sv.has_escape {
+                        compute_sha256_hex_64(line[sv.start..sv.end], mut hex)
+                    } else {
+                        unescape_str_into(line, sv.start, sv.end, mut sc.val_tmp)?
+                        compute_sha256_hex_64(sc.val_tmp.view_of(), mut hex)
+                    }
+                } else {
+                    compute_sha256_hex_64([], mut hex)
+                }
+                out.push_byte('"')
+                out.push_bytes(hex)
+                out.push_byte('"')
+            }
+            .RedactLast4 => {
+                let pfx_off = o.aux_off.to_u64()
+                let pfx_len = o.aux_len.to_u64()
+                sc.val_tmp2.clear()
+                sc.val_tmp2.push_bytes(pool[pfx_off..pfx_off + pfx_len])
+                if sv.kind == .Str {
+                    if !sv.has_escape {
+                        let slen = sv.end - sv.start
+                        let tail_start = if slen >= 4u64 { sv.end - 4u64 } else { sv.start }
+                        sc.val_tmp2.push_bytes(line[tail_start..sv.end])
+                    } else {
+                        unescape_str_into(line, sv.start, sv.end, mut sc.val_tmp)?
+                        let uv = sc.val_tmp.view_of()
+                        let ulen = uv.len()
+                        let ts = if ulen >= 4u64 { ulen - 4u64 } else { 0u64 }
+                        sc.val_tmp2.push_bytes(uv[ts..ulen])
+                    }
+                }
+                std.json.push_str_bytes(mut out, sc.val_tmp2.view_of())
+            }
+            .TierI64 => {
+                let iv = if sv.kind == .Int { sv.int_val } else { 0i64 }
+                let matched: bool = false
+                let ri = o.rules_start.to_u64()
+                let rend = o.rules_end.to_u64()
+                while ri < rend {
+                    let r = rules[ri]
+                    if iv >= r.gte {
+                        let to = r.tag_json_off.to_u64()
+                        let tl = r.tag_json_len.to_u64()
+                        out.push_bytes(pool[to..to + tl])
+                        matched = true
+                        break
+                    }
+                    ri += 1u64
+                }
+                if !matched {
+                    let dof = o.aux_off.to_u64()
+                    let dln = o.aux_len.to_u64()
+                    out.push_bytes(pool[dof..dof + dln])
+                }
+            }
+        }
+        oi += 1u64
+    }
+    out.push_byte('}')
+    out.push_byte('\n')
+}
+
+/// Single-pass output JSON line formatter using `Bytes.write_spare`.
+/// Eliminates the Pass 1 pre-scan and keeps SHA-256 stack arrays out-of-line (0 register spills).
+@inline(never)
+@overflow(wrap)
+pub fn format_output_line(
+    line: [u8],
+    plan: PipelinePlan,
+    mut sc: ScanScratch,
+    mut out: std.bytes.Bytes,
+) fails { ScanError } {
+    let outs = plan.outputs.view_of()
+    let no = outs.len()
+    let start_len = out.len()
+    let max_add: u64 = plan.base_out_overhead + line.len() * 2u64 + 64u64
+    let pool = plan.str_pool.view_of()
+    let rules = plan.tier_rules.view_of()
+    let plen = pool.len()
+    let llen = line.len()
+    let rlen = rules.len()
+    let need_slow: bool = false
+
+    let _ = out.write_spare(max_add, { mut w =>
+        let hex: [u8; 64] = [0u8; 64]
+        let j: u64 = 0u64
+        while j < no {
+            let o = outs[j]
+            let po = o.prefix_off.to_u64()
+            let pl = o.prefix_len.to_u64()
+            if po + pl <= plen && w.remaining() >= pl + 2u64 {
+                w.push_bytes(pool[po..po + pl])
+            } else {
+                need_slow = true
+                break
+            }
+            let sv = get_slot(sc, o.slot)
+            match o.kind {
+                .CopyStr => {
+                    if sv.kind != .Str || sv.has_escape || sv.end > llen || sv.start > sv.end {
+                        need_slow = true
+                        break
+                    }
+                    let slen = sv.end - sv.start
+                    if w.remaining() < slen + 4u64 {
+                        need_slow = true
+                        break
+                    }
+                    w.push('"')
+                    w.push_bytes(line[sv.start..sv.end])
+                    w.push('"')
+                }
+                .CopyI64 => {
+                    if sv.kind == .Int && sv.start < sv.end && sv.end <= llen && w.remaining() >= (sv.end - sv.start) + 4u64 {
+                        // Fast copy of validated canonical integer bytes directly from input!
+                        w.push_bytes(line[sv.start..sv.end])
+                    } else if w.remaining() >= 26u64 {
+                        let iv = if sv.kind == .Int { sv.int_val } else { 0i64 }
+                        spare_push_i64(mut w, iv)
+                    } else {
+                        need_slow = true
+                        break
+                    }
+                }
+                .Sha256Hex => {
+                    if sv.kind != .Str || sv.has_escape || sv.end > llen || sv.start > sv.end || w.remaining() < 68u64 {
+                        need_slow = true
+                        break
+                    }
+                    compute_sha256_hex_64(line[sv.start..sv.end], mut hex)
+                    w.push('"')
+                    w.push_bytes(hex)
+                    w.push('"')
+                }
+                .RedactLast4 => {
+                    if sv.kind != .Str || sv.has_escape || sv.end > llen || sv.start > sv.end {
+                        need_slow = true
+                        break
+                    }
+                    let p2o = o.aux2_off.to_u64()
+                    let p2l = o.aux2_len.to_u64()
+                    let slen = sv.end - sv.start
+                    let tail_start = if slen >= 4u64 { sv.end - 4u64 } else { sv.start }
+                    let tail_len = sv.end - tail_start
+                    if p2o + p2l > plen || w.remaining() < p2l + tail_len + 4u64 {
+                        need_slow = true
+                        break
+                    }
+                    w.push('"')
+                    if p2l > 0u64 {
+                        w.push_bytes(pool[p2o..p2o + p2l])
+                    }
+                    w.push_bytes(line[tail_start..sv.end])
+                    w.push('"')
+                }
+                .TierI64 => {
+                    let iv = if sv.kind == .Int { sv.int_val } else { 0i64 }
+                    let matched: bool = false
+                    let ri = o.rules_start.to_u64()
+                    let rend = o.rules_end.to_u64()
+                    while ri < rend && ri < rlen {
+                        let r = rules[ri]
+                        if iv >= r.gte {
+                            let to = r.tag_json_off.to_u64()
+                            let tl = r.tag_json_len.to_u64()
+                            if to + tl <= plen && w.remaining() >= tl + 2u64 {
+                                w.push_bytes(pool[to..to + tl])
+                            } else {
+                                need_slow = true
+                            }
+                            matched = true
+                            break
+                        }
+                        ri += 1u64
+                    }
+                    if need_slow { break }
+                    if !matched {
+                        let dof = o.aux_off.to_u64()
+                        let dln = o.aux_len.to_u64()
+                        if dof + dln <= plen && w.remaining() >= dln + 2u64 {
+                            w.push_bytes(pool[dof..dof + dln])
+                        } else {
+                            need_slow = true
+                            break
+                        }
+                    }
+                }
+            }
+            j += 1u64
+        }
+        if !need_slow && w.remaining() >= 2u64 {
+            w.push('}')
+            w.push('\n')
+        } else {
+            need_slow = true
+        }
+    })
+
+    if need_slow {
+        out.truncate(start_len)
+        format_output_line_slow(line, plan, mut sc, mut out)?
+    }
+}

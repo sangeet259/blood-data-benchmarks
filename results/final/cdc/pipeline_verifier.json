@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "name": "verifier-unseen-adversarial-cdc",
+  "filters": [
+    { "path": "op", "op": "eq", "value": "u" },
+    { "path": "source.table", "op": "neq", "value": "refunds" },
+    { "path": "after", "op": "not_null" },
+    { "path": "after.amount_cents", "op": "gte_i64", "value": 15000 }
+  ],
+  "dedupe": {
+    "enabled": true,
+    "window_cap": 4096,
+    "key_paths": ["source.table", "after.id"],
+    "separator": "#"
+  },
+  "outputs": [
+    {
+      "out": "bucket",
+      "op": "tier_i64",
+      "path": "after.amount_cents",
+      "rules": [
+        { "gte": 75000, "tag": "whale" },
+        { "gte": 30000, "tag": "silver" }
+      ],
+      "default": "bronze"
+    },
+    { "out": "ccy", "op": "copy_str", "path": "after.currency" },
+    { "out": "cust_hash", "op": "sha256_hex", "path": "after.email" },
+    { "out": "lsn_num", "op": "copy_i64", "path": "source.lsn" },
+    { "out": "masked_id", "op": "redact_last4", "path": "after.ssn", "prefix": "MASKED-" },
+    { "out": "pk", "op": "copy_i64", "path": "after.id" },
+    { "out": "tbl", "op": "copy_str", "path": "source.table" },
+    { "out": "tx_amt", "op": "copy_i64", "path": "after.amount_cents" },
+    { "out": "tx_op", "op": "copy_str", "path": "op" }
+  ]
+}

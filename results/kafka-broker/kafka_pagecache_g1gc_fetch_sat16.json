@@ -1,0 +1,13 @@
+{
+  "addr": "127.0.0.1:9092",
+  "topic": "sat16-kafka_pagecache_g1gc",
+  "total_records": 427632,
+  "total_wire_mb": 217.29268264770508,
+  "elapsed_ms": 681.132,
+  "throughput_msg_s": 627824.720884379,
+  "throughput_mb_s": 319.0166260558456,
+  "fetch_calls": 218,
+  "p50_us": 1299.794,
+  "p99_us": 4901.218,
+  "p999_us": 7437.892
+}

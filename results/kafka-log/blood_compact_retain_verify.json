@@ -1,0 +1,8 @@
+{
+  "compacted_bytes": 27043364,
+  "surviving_records": 99993,
+  "surviving_live": 95093,
+  "surviving_tombstones": 4900,
+  "sha256_compacted_with_tombstones": "efc44f4557a0781796bcde9260f81bc01e167eb6df991fd134318efaceacd3bc",
+  "sha256_compacted_live_only": "03143f8e828f88f2c3df4f6a316b1ab1823d46136a73a3984fc1803ea444a6b3"
+}

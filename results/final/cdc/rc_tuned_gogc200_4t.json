@@ -1,0 +1,15 @@
+{
+  "label": "rc_tuned_gogc200_4t",
+  "cmd": "taskset -c 0-3 /home/antigravity/blood-bench/cdc-bench/baseline/bin/redpanda-connect run /home/antigravity/blood-bench/verify-report/final/cdc/pipeline_batched_tuned.yaml",
+  "input_events": 500000,
+  "input_bytes": 264811795,
+  "output_events": 328144,
+  "output_bytes": 106068542,
+  "elapsed_ms": 11089.2,
+  "input_events_per_sec": 45088.91,
+  "input_mb_per_sec": 22.77,
+  "peak_rss_kib": 425964,
+  "peak_rss_mib": 415.98,
+  "user_cpu_ms": 38026.69,
+  "sys_cpu_ms": 2257.44
+}

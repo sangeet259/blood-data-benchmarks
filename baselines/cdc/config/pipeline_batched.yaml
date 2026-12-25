@@ -1,0 +1,73 @@
+# Production-tuned Redpanda Connect v4.125.0 pipeline (memory buffer batch_policy=1024 for max file I/O throughput)
+# Environment variables:
+#   INPUT_PATH       - path to input NDJSON file
+#   OUTPUT_PATH      - path to output NDJSON file
+#   PIPELINE_THREADS - worker threads (1 or 4)
+http:
+  enabled: false
+
+logger:
+  level: ERROR
+
+cache_resources:
+  - label: dedup_window
+    lru:
+      cap: 65536
+
+input:
+  file:
+    paths:
+      - "${INPUT_PATH}"
+    scanner:
+      lines: {}
+
+buffer:
+  memory:
+    limit: 67108864
+    batch_policy:
+      enabled: true
+      count: 1024
+
+pipeline:
+  threads: ${PIPELINE_THREADS:4}
+  processors:
+    - mapping: |
+        let op = this.op.string()
+        let amt = this.after.amount_cents.number().catch(-1)
+        root = if $op == "r" || $op == "d" || this.after == null || $amt < 1000 {
+          deleted()
+        } else {
+          this
+        }
+
+    - dedupe:
+        cache: dedup_window
+        key: '${! json("source.table") + ":" + json("after.id").string() }'
+
+    - mapping: |
+        let amt = this.after.amount_cents.number()
+        let ssn = this.after.ssn.string()
+        let ssn_last4 = if $ssn.length() >= 4 { $ssn.slice($ssn.length() - 4) } else { $ssn }
+        root.amount_cents = $amt
+        root.currency = this.after.currency.string()
+        root.customer_id = this.after.customer_id.string()
+        root.email_sha256 = this.after.email.string().hash("sha256").encode("hex")
+        root.event_op = this.op.string()
+        root.event_ts_ms = this.ts_ms.number()
+        root.record_id = this.after.id.number()
+        root.region = this.after.region.string()
+        root.src_lsn = this.source.lsn.number()
+        root.src_table = this.source.table.string()
+        root.ssn_redacted = "***-**-" + $ssn_last4
+        root.tier = if $amt >= 100000 {
+          "platinum"
+        } else if $amt >= 25000 {
+          "gold"
+        } else {
+          "standard"
+        }
+
+output:
+  file:
+    path: "${OUTPUT_PATH}"
+    codec: lines

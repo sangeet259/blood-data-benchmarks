@@ -1,0 +1,467 @@
+/// Non-blocking `std.sys.Poll` (epoll) reactor for `kafka-blood-broker`.
+///
+/// Key perf idioms from PERF_PLAYBOOK.md:
+/// - Flat connection slot arrays (`fds: Vec<Option<Fd>>` + `conns: Vec<ConnState>` + `free: Vec<u32>`).
+/// - Read-cursor RX buffer `(rx, rx_off)` — zero `EagerFrontCompact` O(N^2) shifts; releases oversized
+///   buffers back to `Bytes.new()` when drained so idle RSS stays tiny.
+/// - Batched `accept_nonblocking` up to 128 sockets per poll tick (`TCP_NODELAY` auto-applied by `std.sys.Net`).
+/// - Pipelined frame draining: all complete non-sendfile frames in `rx` batch into `tx` and flush in 1 `send_from`.
+/// - True kernel zero-copy `std.sys.Net.sendfile` for Fetch responses (prefix -> sendfile -> suffix).
+/// - Signal watcher fd (`Signal.Int`, `Signal.Term`) registered directly on the `Poller` for instant clean shutdown.
+namespace kafka_blood
+
+priv const TOK_LISTENER: u64 = 0xffff_fffeu64
+priv const TOK_SIGNAL: u64 = 0xffff_fffdu64
+priv const MAX_FRAME_BYTES: u64 = 67_108_864u64 // 64 MiB
+priv const RX_COMPACT_THRESH: u64 = 65_536u64
+priv const RX_RECV_CHUNK: u64 = 65_536u64
+priv const RX_RELEASE_CAP: u64 = 524_288u64 // 512 KiB (> RX_RECV_CHUNK: zero mmap/munmap thrash!)
+priv const TX_RELEASE_CAP: u64 = 524_288u64
+
+pub struct BrokerConfig {
+    pub host: str = "127.0.0.1",
+    pub adv_host: str = "127.0.0.1",
+    pub port: u16 = 9092u16,
+    pub data_dir: str = "/tmp/kafka-blood-data",
+    pub default_partitions: i32 = 1i32,
+    pub max_segment_bytes: u64 = DEFAULT_MAX_SEGMENT_BYTES,
+    pub index_interval: u64 = DEFAULT_INDEX_INTERVAL,
+    pub fsync_mode: FsyncMode = FsyncMode.None,
+}
+
+priv struct ConnState {
+    active: bool = false,
+    want_write: bool = false,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    rx_off: u64 = 0u64,
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx_off: u64 = 0u64,
+    sf: SendfilePlan = SendfilePlan {},
+}
+
+@inline
+priv fn is_would_block_err(err: std.sys.IoError) -> bool {
+    err.kind is std.sys.IoKind.WouldBlock
+}
+
+priv fn update_poll_interest(
+    mut poller: std.sys.Poller,
+    fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<ConnState>,
+    slot: u64,
+    want_write: bool,
+) -> bool needs { std.sys.Poll } {
+    if conns[slot].want_write == want_write { return true }
+    let interest: std.sys.Interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let ok: bool = if fds[slot] is .Some(ref_fd) {
+        (try std.sys.Poll.modify_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: slot }, interest)) is .Ok(_)
+    } else {
+        false
+    }
+    if ok { conns[slot].want_write = want_write }
+    ok
+}
+
+priv fn close_conn_slot(
+    slot: u64,
+    mut fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<ConnState>,
+    mut free: Vec<u32>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !conns[slot].active { return }
+    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if move prev is .Some(cfd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())
+        std.sys.Net.close_quiet(move cfd)
+    }
+    conns[slot].active = false
+    conns[slot].want_write = false
+    conns[slot].rx = std.bytes.Bytes.new()
+    conns[slot].rx_off = 0u64
+    conns[slot].tx = std.bytes.Bytes.new()
+    conns[slot].tx_off = 0u64
+    conns[slot].sf = SendfilePlan {}
+    free.push(slot.to_u32())
+}
+
+/// Flushes pending `tx` buffer and any active zero-copy `sendfile` plan on `slot`.
+/// Returns `true` if connection stays healthy, `false` on fatal socket error/EOF.
+priv fn flush_conn_tx(
+    slot: u64,
+    fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<ConnState>,
+    broker: BrokerState,
+) -> bool needs { std.sys.Net, std.sys.Fs } {
+    loop {
+        // 1. Drain buffered bytes in tx[tx_off..tx.len()]
+        while conns[slot].tx_off < conns[slot].tx.len() {
+            let res = if fds[slot] is .Some(ref_fd) {
+                try std.sys.Net.send_from(ref_fd, conns[slot].tx, conns[slot].tx_off)
+            } else {
+                return false
+            }
+            match res {
+                .Ok(n) => {
+                    if n == 0u64 { return false }
+                    conns[slot].tx_off += n
+                }
+                .Err(err) => {
+                    if is_would_block_err(err) { return true }
+                    return false
+                }
+            }
+        }
+        // TX buffer fully drained: reset cursor & release oversized buffer
+        if conns[slot].tx.len() > 0u64 {
+            conns[slot].tx_off = 0u64
+            if conns[slot].tx.cap() > TX_RELEASE_CAP {
+                conns[slot].tx = std.bytes.Bytes.new()
+            } else {
+                conns[slot].tx.clear()
+            }
+        }
+
+        // 2. If a zero-copy Fetch sendfile is active, stream straight from log_fd -> socket!
+        if !conns[slot].sf.active { return true }
+
+        while conns[slot].sf.file_len > 0u64 {
+            let pslot: u64 = conns[slot].sf.part_slot
+            let sidx: u64 = conns[slot].sf.seg_idx
+            let foff: u64 = conns[slot].sf.file_off
+            let flen: u64 = conns[slot].sf.file_len
+            let res = if fds[slot] is .Some(ref_fd) {
+                try std.sys.Net.sendfile(ref_fd, broker.partitions[pslot].log_fds[sidx], foff, flen)
+            } else {
+                return false
+            }
+            match res {
+                .Ok(n) => {
+                    if n == 0u64 { return false }
+                    conns[slot].sf.file_off += n
+                    conns[slot].sf.file_len -= n
+                }
+                .Err(err) => {
+                    if is_would_block_err(err) { return true }
+                    return false
+                }
+            }
+        }
+
+        // Sendfile payload finished! Append trailing flexible tag-buffer zero bytes (if any) and loop to flush.
+        let suf: u64 = conns[slot].sf.suffix_zeros
+        conns[slot].sf = SendfilePlan {}
+        if suf == 0u64 { return true }
+        for _ in 0u64..suf {
+            conns[slot].tx.push_byte(0u8)
+        }
+    }
+}
+
+@inline
+priv fn conn_has_pending_tx(c: ConnState) -> bool {
+    c.tx_off < c.tx.len() || c.sf.active
+}
+
+/// Compacts `rx` only when read cursor passes threshold (avoiding `EagerFrontCompact` O(N^2) shifts).
+priv fn maybe_compact_rx(mut c: ConnState) {
+    let n: u64 = c.rx.len()
+    if c.rx_off >= n {
+        c.rx_off = 0u64
+        if c.rx.cap() > RX_RELEASE_CAP {
+            c.rx = std.bytes.Bytes.new()
+        } else {
+            c.rx.clear()
+        }
+    } else if c.rx_off >= RX_COMPACT_THRESH && c.rx_off * 2u64 >= n {
+        c.rx.consume(c.rx_off)
+        c.rx_off = 0u64
+    }
+}
+
+/// Processes all complete Kafka wire frames currently buffered in `conns[slot].rx`
+/// while no `sendfile` is blocked in-flight. Returns `false` if connection must close.
+@overflow(wrap)
+priv fn drain_conn_frames(
+    slot: u64,
+    fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<ConnState>,
+    mut broker: BrokerState,
+) -> bool needs { std.sys.Net, std.sys.Fs } {
+    loop {
+        if conns[slot].sf.active { return true }
+        let avail: u64 = conns[slot].rx.len() - conns[slot].rx_off
+        if avail < 4u64 { break }
+        let frame_len_i: i32 = read_i32_be(conns[slot].rx.view_of(), conns[slot].rx_off)
+        if frame_len_i <= 0i32 { return false }
+        let frame_len: u64 = frame_len_i.to_u64()
+        if frame_len > MAX_FRAME_BYTES { return false }
+        if avail < 4u64 + frame_len { break }
+
+        let body_start: u64 = conns[slot].rx_off + 4u64
+        let body_end: u64 = body_start + frame_len
+        conns[slot].rx_off = body_end
+
+        // Peek api_key to flush pending TX before a Fetch sendfile so responses stay strictly FIFO.
+        let api_key: i16 = if frame_len >= 2u64 { read_i16_be(conns[slot].rx.view_of(), body_start) } else { -1i16 }
+        if api_key == 1i16 && conn_has_pending_tx(conns[slot]) {
+            if !flush_conn_tx(slot, fds, mut conns, broker) { return false }
+            if conn_has_pending_tx(conns[slot]) {
+                // Rewind rx_off so this Fetch is dispatched as soon as prior TX finishes!
+                conns[slot].rx_off = body_start - 4u64
+                return true
+            }
+        }
+
+        let outcome_res = try {
+            let body_mut: [u8] = conns[slot].rx.slice_mut(body_start, body_end)
+            dispatch_request(mut broker, mut body_mut, mut conns[slot].tx)?
+        }
+        match outcome_res {
+            .Ok(outcome) => {
+                if outcome.sendfile.active {
+                    conns[slot].sf = outcome.sendfile
+                    // Immediately flush prefix + kernel sendfile + suffix!
+                    if !flush_conn_tx(slot, fds, mut conns, broker) { return false }
+                }
+            }
+            .Err(_) => return false
+        }
+    }
+
+    maybe_compact_rx(mut conns[slot])
+    if conn_has_pending_tx(conns[slot]) {
+        if !flush_conn_tx(slot, fds, mut conns, broker) { return false }
+    }
+    true
+}
+
+/// Runs the Kafka-compatible TCP broker reactor until `SIGINT`/`SIGTERM`.
+pub fn run_broker(cfg: BrokerConfig) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
+    let broker_res = try BrokerState.new(
+        cfg.data_dir,
+        cfg.adv_host,
+        cfg.port.to_i32(),
+        cfg.default_partitions,
+        cfg.max_segment_bytes,
+        cfg.index_interval,
+        cfg.fsync_mode,
+    )
+    let broker: BrokerState = match move broker_res {
+        .Ok(b) => move b
+        .Err(e) => {
+            std.sys.Stdio.eprintln("kafka-blood-broker: failed to init data dir: $e")
+            return 1u8
+        }
+    }
+    defer BrokerState.close(move broker)
+
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(cfg.host) catch {
+        std.Malformed { .. } => std.sys.Ipv4Addr.LOCALHOST
+    }
+    let bind_addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ip, cfg.port)
+    let listener_res = try std.sys.Net.listen(
+        bind_addr,
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4096i32 },
+    )
+    let listener: std.os.Fd = match move listener_res {
+        .Ok(fd) => move fd
+        .Err(e) => {
+            std.sys.Stdio.eprintln("kafka-blood-broker: listen failed on ${cfg.host}:${cfg.port}: $e")
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let bound_port: u16 = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => cfg.port
+    }
+    broker.adv_port = bound_port.to_i32()
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+
+    let poller_res = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match move poller_res {
+        .Ok(p) => move p
+        .Err(e) => {
+            std.sys.Stdio.eprintln("kafka-blood-broker: poll open failed: $e")
+            return 1u8
+        }
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    if (try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: TOK_LISTENER }, std.sys.Interest.of(.Readable))) is .Err(e) {
+        std.sys.Stdio.eprintln("kafka-blood-broker: register listener failed: $e")
+        return 1u8
+    }
+
+    let sigs: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = match (try std.sys.Signals.open(sigs)) {
+        .Ok(w) => {
+            if std.sys.Signals.poll_fd(w) is .Some(sfd) {
+                let _ = try std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TOK_SIGNAL }, std.sys.Interest.of(.Readable))
+            }
+            .Some(move w)
+        }
+        .Err(_) => .None
+    }
+    defer {
+        if move sig_watcher_opt is .Some(w) {
+            let _ = try std.sys.Signals.close(move w)
+        }
+    }
+
+    let mode_label: str = match cfg.fsync_mode {
+        FsyncMode.None => "pagecache"
+        FsyncMode.Ordered => "fsync-ordered"
+        FsyncMode.Stable => "fsync-stable"
+    }
+    std.sys.Stdio.eprintln("kafka-blood-broker ready addr=${cfg.host}:${bound_port} data_dir=${cfg.data_dir} mode=${mode_label}")
+
+    let fds: Vec<Option<std.os.Fd>> = Vec.new_linear<Option<std.os.Fd>>()
+    let conns: Vec<ConnState> = []
+    let free: Vec<u32> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let running: bool = true
+
+    while running {
+        events.clear()
+        let n_ev: u64 = std.sys.Poll.wait(mut poller, mut events, .None) catch {
+            err => {
+                if err.kind is std.sys.IoKind.WouldBlock { continue }
+                0u64
+            }
+        }
+        for ei in 0u64..n_ev {
+            let ev: std.sys.PollEvent = events[ei]
+            let tok: u64 = ev.token.raw
+            if tok == TOK_SIGNAL {
+                if sig_watcher_opt is .Some(w) {
+                    if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(_)) {
+                        running = false
+                        break
+                    }
+                }
+                continue
+            }
+            if tok == TOK_LISTENER {
+                let acc_n: u64 = 0u64
+                while acc_n < 128u64 {
+                    let cfd = match (try std.sys.Net.accept_nonblocking(listener)) {
+                        .Ok(fd) => move fd
+                        .Err(err) => {
+                            if is_would_block_err(err) { break }
+                            break
+                        }
+                    }
+                    let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                    let slot: u64 = match (try free.pop()) {
+                        .Ok(idx32) => {
+                            let idx: u64 = idx32.to_u64()
+                            let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .Some(move cfd))
+                            if move prev is .Some(old) { std.sys.Net.close_quiet(move old) }
+                            conns[idx].active = true
+                            conns[idx].want_write = false
+                            conns[idx].rx_off = 0u64
+                            conns[idx].rx.clear()
+                            conns[idx].tx_off = 0u64
+                            conns[idx].tx.clear()
+                            conns[idx].sf = SendfilePlan {}
+                            idx
+                        }
+                        .Err(_) => {
+                            let idx: u64 = fds.len_linear()
+                            fds.push_linear(.Some(move cfd))
+                            conns.push(ConnState { active: true })
+                            idx
+                        }
+                    }
+                    let reg_ok: bool = if fds[slot] is .Some(ref_fd) {
+                        (try std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Ok(_)
+                    } else {
+                        false
+                    }
+                    if !reg_ok {
+                        close_conn_slot(slot, mut fds, mut conns, mut free, mut poller)
+                    }
+                    acc_n += 1u64
+                }
+                continue
+            }
+
+            // Client connection event
+            let slot: u64 = tok
+            if slot >= conns.len() || !conns[slot].active { continue }
+            if ev.error {
+                close_conn_slot(slot, mut fds, mut conns, mut free, mut poller)
+                continue
+            }
+
+            let alive: bool = true
+            if ev.writable && conn_has_pending_tx(conns[slot]) {
+                alive = flush_conn_tx(slot, fds, mut conns, broker)
+                if alive && !conns[slot].sf.active && conns[slot].rx.len() > conns[slot].rx_off {
+                    alive = drain_conn_frames(slot, fds, mut conns, mut broker)
+                }
+            }
+
+            if alive && ev.readable {
+                let read_done: bool = false
+                let reads: u64 = 0u64
+                while !read_done && reads < 16u64 {
+                    let rres = if fds[slot] is .Some(ref_fd) {
+                        try std.sys.Net.recv_upto(ref_fd, mut conns[slot].rx, RX_RECV_CHUNK)
+                    } else {
+                        alive = false
+                        break
+                    }
+                    match rres {
+                        .Ok(got) => {
+                            if got == 0u64 {
+                                alive = false
+                                break
+                            }
+                            if got < RX_RECV_CHUNK { read_done = true }
+                            reads += 1u64
+                        }
+                        .Err(err) => {
+                            if is_would_block_err(err) {
+                                read_done = true
+                            } else {
+                                alive = false
+                                break
+                            }
+                        }
+                    }
+                }
+                if alive && conns[slot].rx.len() > conns[slot].rx_off {
+                    alive = drain_conn_frames(slot, fds, mut conns, mut broker)
+                }
+            }
+
+            if alive && ev.hangup && !conn_has_pending_tx(conns[slot]) {
+                alive = false
+            }
+
+            if !alive {
+                close_conn_slot(slot, mut fds, mut conns, mut free, mut poller)
+            } else {
+                let need_w: bool = conn_has_pending_tx(conns[slot])
+                if !update_poll_interest(mut poller, fds, mut conns, slot, need_w) {
+                    close_conn_slot(slot, mut fds, mut conns, mut free, mut poller)
+                }
+            }
+        }
+    }
+
+    // Close all active client sockets cleanly on shutdown
+    Vec.drain_with(move fds) { move opt_fd =>
+        if move opt_fd is .Some(fd) {
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    0u8
+}

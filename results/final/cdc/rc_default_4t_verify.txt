@@ -1,0 +1,1 @@
+PASS: 328144 records matched /home/antigravity/blood-bench/cdc-bench/baseline/out/golden_500k.json bit-for-bit (canonical_sorted_sha256=fb8ce56f8ea6b1d77c55652b9e10ed203e63ac3fda8cbf0c55bbd6d7b4254297, ordered_match=false)

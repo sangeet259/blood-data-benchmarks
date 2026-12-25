@@ -1,0 +1,23 @@
+[
+  {
+    "r": 1,
+    "wall_ms": 4.415,
+    "wait4_rss_kib": 8576,
+    "proc_hwm_kib": null,
+    "proc_rss_kib": null
+  },
+  {
+    "r": 2,
+    "wall_ms": 4.61,
+    "wait4_rss_kib": 8576,
+    "proc_hwm_kib": null,
+    "proc_rss_kib": null
+  },
+  {
+    "r": 3,
+    "wall_ms": 4.799,
+    "wait4_rss_kib": 8576,
+    "proc_hwm_kib": null,
+    "proc_rss_kib": null
+  }
+]

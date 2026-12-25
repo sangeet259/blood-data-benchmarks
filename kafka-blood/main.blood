@@ -1,0 +1,371 @@
+/// CLI entry points for `kafka-blood-broker` (`broker_main`) and `kafka-blood-log` (`log_main`).
+namespace kafka_blood
+
+/// Parses `VmRSS:` and `VmHWM:` in KiB from `/proc/self/status` (Linux).
+priv fn read_proc_rss_kib() -> (u64, u64) needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text("/proc/self/status") catch {
+        std.sys.IoError { .. } => return (0u64, 0u64)
+        std.Malformed { .. } => return (0u64, 0u64)
+    }
+    let rss: u64 = 0u64
+    let hwm: u64 = 0u64
+    let b: [u8] = text
+    let at: u64 = 0u64
+    while at < b.len() {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(b, mut at)
+        let line: view str = text[start..end]
+        if line.starts_with("VmRSS:") {
+            rss = parse_kib_field(line)
+        } else if line.starts_with("VmHWM:") {
+            hwm = parse_kib_field(line)
+        }
+    }
+    (rss, hwm)
+}
+
+priv fn parse_kib_field(line: str) -> u64 {
+    let b: [u8] = line
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n && (b[i] < '0' || b[i] > '9') { i += 1u64 }
+    let v: u64 = 0u64
+    while i < n && b[i] >= '0' && b[i] <= '9' {
+        v = v * 10u64 + (b[i] - '0').to_u64()
+        i += 1u64
+    }
+    v
+}
+
+priv fn parse_u64_flag(s: str) -> Option<u64> {
+    let v: u64 = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn run_broker_cli(args: Vec<str>, start_idx: u64) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
+    let cfg: BrokerConfig = BrokerConfig {}
+    let adv_set: bool = false
+    let i: u64 = start_idx
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--host" && i + 1u64 < n {
+            cfg.host = args[i + 1u64].clone()
+            if !adv_set { cfg.adv_host = cfg.host.clone() }
+            i += 2u64
+        } else if a == "--advertised-host" && i + 1u64 < n {
+            cfg.adv_host = args[i + 1u64].clone()
+            adv_set = true
+            i += 2u64
+        } else if a == "--port" && i + 1u64 < n {
+            let .Some(p) = parse_u64_flag(args[i + 1u64]) else { return 2u8 }
+            cfg.port = p.to_u16()
+            i += 2u64
+        } else if a == "--data-dir" && i + 1u64 < n {
+            cfg.data_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--partitions" && i + 1u64 < n {
+            let .Some(p) = parse_u64_flag(args[i + 1u64]) else { return 2u8 }
+            cfg.default_partitions = p.to_i32()
+            i += 2u64
+        } else if a == "--segment-bytes" && i + 1u64 < n {
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else { return 2u8 }
+            cfg.max_segment_bytes = v
+            i += 2u64
+        } else if a == "--index-interval" && i + 1u64 < n {
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else { return 2u8 }
+            cfg.index_interval = v
+            i += 2u64
+        } else if a == "--fsync" || a == "--fsync-mode=stable" {
+            cfg.fsync_mode = FsyncMode.Stable
+            i += 1u64
+        } else if a == "--fdatasync" || a == "--fsync-mode=ordered" {
+            cfg.fsync_mode = FsyncMode.Ordered
+            i += 1u64
+        } else if a == "--pagecache" || a == "--fsync-mode=none" {
+            cfg.fsync_mode = FsyncMode.None
+            i += 1u64
+        } else if a == "--fsync-mode" && i + 1u64 < n {
+            let m: str = args[i + 1u64]
+            if m == "stable" { cfg.fsync_mode = FsyncMode.Stable }
+            else if m == "ordered" { cfg.fsync_mode = FsyncMode.Ordered }
+            else if m == "none" { cfg.fsync_mode = FsyncMode.None }
+            else {
+                std.sys.Stdio.eprintln("invalid --fsync-mode: $m (expected none|ordered|stable)")
+                return 2u8
+            }
+            i += 2u64
+        } else if a == "-h" || a == "--help" {
+            std.sys.Stdio.eprintln("usage: kafka-blood-broker [--host 127.0.0.1] [--port 9092] [--data-dir DIR] [--partitions N] [--pagecache|--fsync|--fdatasync|--fsync-mode=none|ordered|stable]")
+            return 0u8
+        } else {
+            std.sys.Stdio.eprintln("unknown broker arg: $a")
+            return 2u8
+        }
+    }
+    run_broker(cfg)
+}
+
+priv fn run_scan_cli(args: Vec<str>, start_idx: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let path: str = ""
+    let prefix: str = ""
+    let check_prefix: bool = false
+    let threads: u64 = 1u64
+    let warmup: u64 = 0u64
+    let iters: u64 = 1u64
+    let want_sha: bool = false
+    let i: u64 = start_idx
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--prefix" && i + 1u64 < n {
+            prefix = args[i + 1u64].clone()
+            check_prefix = prefix.len() > 0u64
+            i += 2u64
+        } else if a == "--threads" && i + 1u64 < n {
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else { return 2u8 }
+            threads = v
+            i += 2u64
+        } else if a == "--warmup" && i + 1u64 < n {
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else { return 2u8 }
+            warmup = v
+            i += 2u64
+        } else if a == "--iters" && i + 1u64 < n {
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else { return 2u8 }
+            iters = if v == 0u64 { 1u64 } else { v }
+            i += 2u64
+        } else if a == "--sha256" {
+            want_sha = true
+            i += 1u64
+        } else if path.len() == 0u64 {
+            path = a.clone()
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("unknown scan arg: $a")
+            return 2u8
+        }
+    }
+    if path.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: kafka-blood-log scan <file.log> [--prefix STR] [--threads N] [--warmup N] [--iters N] [--sha256]")
+        return 2u8
+    }
+
+    let st = std.sys.Fs.stat(path) catch {
+        e => {
+            std.sys.Stdio.eprintln("scan stat failed: $e")
+            return 1u8
+        }
+    }
+    let file_bytes: u64 = st.len
+    let pbytes: [u8] = prefix
+
+    for _ in 0u64..warmup {
+        let _ = scan_log_file(path, pbytes, check_prefix, threads) catch {
+            e => {
+                std.sys.Stdio.eprintln("scan warmup failed: $e")
+                return 1u8
+            }
+        }
+    }
+
+    let t0: u64 = std.perf.now_ns()
+    let last_stats: ScanStats = ScanStats {}
+    for _ in 0u64..iters {
+        last_stats = scan_log_file(path, pbytes, check_prefix, threads) catch {
+            e => {
+                std.sys.Stdio.eprintln("scan failed: $e")
+                return 1u8
+            }
+        }
+    }
+    let elapsed_ns: u64 = std.perf.now_ns().saturating_sub(t0)
+    let per_iter_ms: f64 = (elapsed_ns.to_f64() / 1_000_000.0) / iters.to_f64()
+    let mb_per_s: f64 = if elapsed_ns > 0u64 {
+        ((file_bytes * iters).to_f64() / 1_048_576.0) / (elapsed_ns.to_f64() / 1_000_000_000.0)
+    } else { 0.0 }
+
+    let sha_hex: str = ""
+    if want_sha {
+        let fd_res = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+        if move fd_res is .Ok(fd) {
+            defer std.sys.Fs.close_quiet(move fd)
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let rd_res = try read_all_fd(fd, mut buf)
+            if rd_res is .Ok(_) {
+                sha_hex = compute_log_sha256_bytes(buf.view_of()) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("sha256 failed: $e")
+                        return 1u8
+                    }
+                }
+            }
+        }
+    }
+    let (rss_kib, hwm_kib) = read_proc_rss_kib()
+
+    let out: str = "{\"op\":\"scan\",\"file\":\"$path\",\"file_bytes\":$file_bytes,\"threads\":$threads,\"iters\":$iters,\"batches\":${last_stats.batches},\"records\":${last_stats.records},\"key_bytes\":${last_stats.key_bytes},\"val_bytes\":${last_stats.val_bytes},\"tombstones\":${last_stats.tombstones},\"matched\":${last_stats.matched},\"first_offset\":${last_stats.first_offset},\"last_offset\":${last_stats.last_offset},\"elapsed_ms\":"
+    out.push_f64(per_iter_ms, 3u8)
+    out.push(",\"mb_per_s\":")
+    out.push_f64(mb_per_s, 2u8)
+    out.push(",\"vm_rss_kib\":$rss_kib,\"vm_hwm_kib\":$hwm_kib,\"sha256\":\"$sha_hex\"}\n")
+    std.sys.Stdio.write_out(out) catch {
+        e => {
+            std.sys.Stdio.eprintln("stdout write failed: $e")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+priv fn run_compact_cli(args: Vec<str>, start_idx: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let in_path: str = ""
+    let out_dir: str = ""
+    let drop_tombstones: bool = false
+    let do_fsync: bool = true
+    let max_batch_bytes: u64 = 65_536u64
+    let index_interval: u64 = DEFAULT_INDEX_INTERVAL
+    let warmup: u64 = 0u64
+    let iters: u64 = 1u64
+    let i: u64 = start_idx
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--drop-tombstones" {
+            drop_tombstones = true
+            i += 1u64
+        } else if a == "--retain-tombstones" {
+            drop_tombstones = false
+            i += 1u64
+        } else if a == "--fsync" {
+            do_fsync = true
+            i += 1u64
+        } else if a == "--no-fsync" {
+            do_fsync = false
+            i += 1u64
+        } else if a == "--max-batch-bytes" && i + 1u64 < n {
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else { return 2u8 }
+            max_batch_bytes = v
+            i += 2u64
+        } else if a == "--index-interval" && i + 1u64 < n {
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else { return 2u8 }
+            index_interval = v
+            i += 2u64
+        } else if a == "--warmup" && i + 1u64 < n {
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else { return 2u8 }
+            warmup = v
+            i += 2u64
+        } else if a == "--iters" && i + 1u64 < n {
+            let .Some(v) = parse_u64_flag(args[i + 1u64]) else { return 2u8 }
+            iters = if v == 0u64 { 1u64 } else { v }
+            i += 2u64
+        } else if in_path.len() == 0u64 {
+            in_path = a.clone()
+            i += 1u64
+        } else if out_dir.len() == 0u64 {
+            out_dir = a.clone()
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("unknown compact arg: $a")
+            return 2u8
+        }
+    }
+    if in_path.len() == 0u64 || out_dir.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: kafka-blood-log compact <in.log> <out_dir> [--retain-tombstones|--drop-tombstones] [--fsync|--no-fsync] [--warmup N] [--iters N]")
+        return 2u8
+    }
+
+    for _ in 0u64..warmup {
+        let _ = compact_log_file(in_path, out_dir, drop_tombstones, max_batch_bytes, index_interval, do_fsync) catch {
+            e => {
+                std.sys.Stdio.eprintln("compact warmup failed: $e")
+                return 1u8
+            }
+        }
+    }
+
+    let t0: u64 = std.perf.now_ns()
+    let cs: CompactStats = CompactStats {}
+    for _ in 0u64..iters {
+        cs = compact_log_file(in_path, out_dir, drop_tombstones, max_batch_bytes, index_interval, do_fsync) catch {
+            e => {
+                std.sys.Stdio.eprintln("compact failed: $e")
+                return 1u8
+            }
+        }
+    }
+    let elapsed_ns: u64 = std.perf.now_ns().saturating_sub(t0)
+    let per_iter_ms: f64 = (elapsed_ns.to_f64() / 1_000_000.0) / iters.to_f64()
+    let mb_per_s: f64 = if elapsed_ns > 0u64 {
+        ((cs.in_bytes * iters).to_f64() / 1_048_576.0) / (elapsed_ns.to_f64() / 1_000_000_000.0)
+    } else { 0.0 }
+    let (rss_kib, hwm_kib) = read_proc_rss_kib()
+
+    let out: str = "{\"op\":\"compact\",\"in_file\":\"$in_path\",\"out_dir\":\"$out_dir\",\"fsync\":$do_fsync,\"iters\":$iters,\"in_batches\":${cs.in_batches},\"in_records\":${cs.in_records},\"out_batches\":${cs.out_batches},\"out_records\":${cs.out_records},\"unique_keys\":${cs.unique_keys},\"dropped_records\":${cs.dropped_records},\"tombstones_dropped\":${cs.tombstones_dropped},\"in_bytes\":${cs.in_bytes},\"out_bytes\":${cs.out_bytes},\"out_base_offset\":${cs.out_base_offset},\"elapsed_ms\":"
+    out.push_f64(per_iter_ms, 3u8)
+    out.push(",\"mb_per_s\":")
+    out.push_f64(mb_per_s, 2u8)
+    out.push(",\"vm_rss_kib\":$rss_kib,\"vm_hwm_kib\":$hwm_kib}\n")
+    std.sys.Stdio.write_out(out) catch {
+        e => {
+            std.sys.Stdio.eprintln("stdout write failed: $e")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+/// Entry point for standalone `kafka-blood-broker` binary.
+pub fn kafka_blood.broker.main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let args: Vec<str> = std.os.args()
+        run_broker_cli(args, 0u64)
+    }
+}
+
+/// Entry point for standalone `kafka-blood-log` binary (`scan` | `compact`).
+pub fn kafka_blood.log.main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let args: Vec<str> = std.os.args()
+        if args.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: kafka-blood-log <scan|compact> ...")
+            return 2u8
+        }
+        let cmd: str = args[0u64]
+        if cmd == "scan" {
+            run_scan_cli(args, 1u64)
+        } else if cmd == "compact" {
+            run_compact_cli(args, 1u64)
+        } else {
+            std.sys.Stdio.eprintln("unknown subcommand: $cmd (expected scan or compact)")
+            2u8
+        }
+    }
+}
+
+/// Default entry point dispatching `broker`, `scan`, or `compact`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let args: Vec<str> = std.os.args()
+        if args.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: kafka-blood <broker|scan|compact> ...")
+            return 2u8
+        }
+        let cmd: str = args[0u64]
+        if cmd == "broker" {
+            run_broker_cli(args, 1u64)
+        } else if cmd == "scan" {
+            run_scan_cli(args, 1u64)
+        } else if cmd == "compact" {
+            run_compact_cli(args, 1u64)
+        } else {
+            std.sys.Stdio.eprintln("unknown subcommand: $cmd")
+            2u8
+        }
+    }
+}

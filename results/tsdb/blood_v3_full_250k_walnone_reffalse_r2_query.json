@@ -1,0 +1,95 @@
+{
+  "engine": "tsdb-blood",
+  "blood_version": "0.0.22",
+  "wal_compression": "none",
+  "iterations": 5,
+  "mint": 1699999999000,
+  "maxt": 1700000361000,
+  "total_suite_median_ms": 60.231393,
+  "mem": {
+    "vm_rss_kib": 114616,
+    "vm_hwm_kib": 114616,
+    "vm_rss_mib": 111.9296875,
+    "vm_hwm_mib": 111.9296875
+  },
+  "queries": [
+    {
+      "name": "q1_single_series",
+      "matched_series": 1,
+      "total_samples": 24,
+      "sum": 726006.0,
+      "avg": 30250.25,
+      "min": 26905.0,
+      "max": 33010.0,
+      "sum_rate": 17.694062272665356,
+      "median_ms": 0.004285,
+      "min_ms": 0.00382,
+      "max_ms": 0.02664
+    },
+    {
+      "name": "q2_prod_errors",
+      "matched_series": 12497,
+      "total_samples": 299928,
+      "sum": 5987831218.629992,
+      "avg": 19964.228810347788,
+      "min": 0.0,
+      "max": 58561.0,
+      "sum_rate": 0.0,
+      "median_ms": 10.09222,
+      "min_ms": 9.867165,
+      "max_ms": 10.403271
+    },
+    {
+      "name": "q3_kafka_messages_rate",
+      "matched_series": 31250,
+      "total_samples": 750000,
+      "sum": 21998490127.0,
+      "avg": 29331.320169333332,
+      "min": 1020.0,
+      "max": 58862.0,
+      "sum_rate": 522173.9099044184,
+      "median_ms": 17.281348,
+      "min_ms": 17.061621,
+      "max_ms": 17.672797
+    },
+    {
+      "name": "q4_regex_cdc_topics",
+      "matched_series": 18754,
+      "total_samples": 450096,
+      "sum": 9856151772.169989,
+      "avg": 21897.88794428297,
+      "min": 0.0,
+      "max": 58561.0,
+      "sum_rate": 0.0,
+      "median_ms": 19.314922,
+      "min_ms": 18.358697,
+      "max_ms": 20.004206
+    },
+    {
+      "name": "q5_high_fanout_cluster",
+      "matched_series": 15625,
+      "total_samples": 375000,
+      "sum": 2660801.6500000055,
+      "avg": 7.095471066666681,
+      "min": 0.1,
+      "max": 82.395,
+      "sum_rate": 0.0,
+      "median_ms": 9.453549,
+      "min_ms": 8.46449,
+      "max_ms": 10.060127
+    },
+    {
+      "name": "q6_half_window_range",
+      "matched_series": 7816,
+      "total_samples": 93857,
+      "sum": 2008516171.539995,
+      "avg": 21399.74825042346,
+      "min": 0.0,
+      "max": 56714.0,
+      "sum_rate": 0.0,
+      "median_ms": 4.085069,
+      "min_ms": 3.793676,
+      "max_ms": 5.457306
+    }
+  ]
+}

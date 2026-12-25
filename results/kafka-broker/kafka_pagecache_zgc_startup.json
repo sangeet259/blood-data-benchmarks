@@ -1,0 +1,13 @@
+{
+  "engine": "apache-kafka-4.4.0-kraft",
+  "mode": "pagecache",
+  "gc": "zgc",
+  "heap_mb": 1024,
+  "pin_cores": "0-1",
+  "addr": "127.0.0.1:9092",
+  "pid": 90607,
+  "work_dir": "/home/antigravity/blood-bench/baselines/kafka/work/run-pagecache-zgc-9092",
+  "cold_start_ms": 4913.79,
+  "idle_vm_rss_kib": 404036,
+  "idle_vm_hwm_kib": 404036
+}

@@ -1,0 +1,3 @@
+WARNING: Due to limitations in metric names, topics with a period ('.') or underscore ('_') could collide. To avoid issues it is best to use either, but not both.
+Created topic off-lowlat-blood_rel_pagecache.
+50000 records sent, 31308.703820 records/sec (15.29 MB/sec), 267.57 ms avg latency, 585.00 ms max latency, 302 ms 50th, 319 ms 95th, 324 ms 99th, 327 ms 99.9th.

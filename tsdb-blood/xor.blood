@@ -1,0 +1,1177 @@
+namespace tsdb.xor
+
+// Bit-exact Prometheus Gorilla XOR (`EncXOR`) chunk codec.
+//
+// Matches `github.com/prometheus/prometheus/tsdb/chunkenc/xor.go` and `bstream.go`
+// bit-for-bit so upstream Go `chunkenc.FromData(chunkenc.EncXOR, bytes)` decodes
+// every chunk produced here identically.
+
+pub const CHUNK_HEADER_SIZE: u64 = 2u64
+pub const DEFAULT_SAMPLES_PER_CHUNK: u16 = 120u16
+
+/// Mutable per-series active chunk encoder state (fits cleanly in SoA columns or register copy).
+@derive(Copy, Eq, Show)
+pub struct XorState {
+    pub last_t: i64
+    pub last_v_bits: u64
+    pub last_t_delta: u64
+    pub leading: u8
+    pub trailing: u8
+    pub bit_free: u8
+    pub num_samples: u16
+}
+
+pub fn XorState.empty() -> XorState {
+    XorState {
+        last_t: -9223372036854775807i64 - 1i64
+        last_v_bits: 0u64
+        last_t_delta: 0u64
+        leading: 0xffu8
+        trailing: 0u8
+        bit_free: 0u8
+        num_samples: 0u16
+    }
+}
+
+/// Initializes an existing `Bytes` buffer with the 2-byte BigEndian sample-count header (0).
+@inline
+pub fn init_chunk_buf(mut b: std.bytes.Bytes) {
+    b.clear()
+    b.push_u16_be(0u16)
+}
+
+@inline
+@overflow(wrap)
+priv fn write_bit(mut b: std.bytes.Bytes, mut bit_free: u8, one: bool) {
+    if bit_free == 0u8 {
+        b.push_byte(if one { 0x80u8 } else { 0u8 })
+        bit_free = 7u8
+        return
+    }
+    let last: u64 = b.len() - 1u64
+    if one {
+        let cur: u8 = b.byte(last)
+        b.set(last, cur | (1u8 << (bit_free - 1u8)))
+    }
+    bit_free -= 1u8
+}
+
+/// Writes the rightmost `nbits` (1..=64) of `u_in` in MSB-first order.
+@inline
+@overflow(wrap)
+priv fn write_bits(mut b: std.bytes.Bytes, mut bit_free: u8, u_in: u64, nbits_in: u64) {
+    let nbits: u64 = nbits_in
+    if nbits == 0u64 { return }
+    let u: u64 = u_in << (64u64 - nbits)
+    if bit_free > 0u8 {
+        let free: u64 = bit_free.to_u64()
+        let last: u64 = b.len() - 1u64
+        let cur: u8 = b.byte(last)
+        b.set(last, cur | (u >> (64u64 - free)).to_u8())
+        if nbits < free {
+            bit_free = (free - nbits).to_u8()
+            return
+        }
+        u = u << free
+        nbits -= free
+        bit_free = 0u8
+    }
+    while nbits >= 8u64 {
+        b.push_byte((u >> 56u64).to_u8())
+        u = u << 8u64
+        nbits -= 8u64
+    }
+    if nbits > 0u64 {
+        b.push_byte((u >> 56u64).to_u8())
+        bit_free = (8u64 - nbits).to_u8()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn write_uvarint_aligned(mut b: std.bytes.Bytes, v_in: u64) {
+    let x: u64 = v_in
+    while x >= 0x80u64 {
+        b.push_byte(((x & 0x7fu64) | 0x80u64).to_u8())
+        x = x >> 7u64
+    }
+    b.push_byte(x.to_u8())
+}
+
+@inline
+@overflow(wrap)
+priv fn write_varint_aligned(mut b: std.bytes.Bytes, t: i64) {
+    let ux: u64 = t.to_u64() << 1u64
+    let zz: u64 = if t < 0i64 { ux ^ 0xFFFF_FFFF_FFFF_FFFFu64 } else { ux }
+    write_uvarint_aligned(mut b, zz)
+}
+
+@inline
+@overflow(wrap)
+priv fn xor_write_val(
+    mut b: std.bytes.Bytes,
+    mut bit_free: u8,
+    new_bits: u64,
+    cur_bits: u64,
+    mut leading: u8,
+    mut trailing: u8,
+) {
+    let delta: u64 = new_bits ^ cur_bits
+    if delta == 0u64 {
+        write_bit(mut b, mut bit_free, false)
+        return
+    }
+    write_bit(mut b, mut bit_free, true)
+
+    let new_leading: u8 = delta.leading_zeros().to_u8()
+    let new_trailing: u8 = delta.trailing_zeros().to_u8()
+    if new_leading >= 32u8 {
+        new_leading = 31u8
+    }
+
+    if leading != 0xffu8 && new_leading >= leading && new_trailing >= trailing {
+        write_bit(mut b, mut bit_free, false)
+        let sigbits: u64 = 64u64 - leading.to_u64() - trailing.to_u64()
+        write_bits(mut b, mut bit_free, delta >> trailing.to_u64(), sigbits)
+        return
+    }
+
+    leading = new_leading
+    trailing = new_trailing
+    write_bit(mut b, mut bit_free, true)
+    write_bits(mut b, mut bit_free, new_leading.to_u64(), 5u64)
+    let sigbits: u64 = 64u64 - new_leading.to_u64() - new_trailing.to_u64()
+    // When new_leading == 0 && new_trailing == 0, sigbits == 64; writing 6 bits encodes 0
+    // (decoded back to 64 per Prometheus xor.go).
+    write_bits(mut b, mut bit_free, sigbits, 6u64)
+    write_bits(mut b, mut bit_free, delta >> new_trailing.to_u64(), sigbits)
+}
+
+/// Prometheus exact asymmetric signed bitRange: -((1<<(nbits-1))-1) <= x <= (1<<(nbits-1)).
+@inline
+@overflow(wrap)
+priv fn in_bit_range(x: i64, lo: i64, hi: i64) -> bool {
+    x >= lo && x <= hi
+}
+
+/// Appends one `(t, v)` sample into `b` using `st`, updating `st` and the 2-byte BE count header.
+@inline
+@overflow(wrap)
+pub fn append_sample(mut b: std.bytes.Bytes, mut st: XorState, t: i64, v: f64) {
+    let v_bits: u64 = std.f64.to_bits(v)
+    let num: u16 = st.num_samples
+    if b.len() < 2u64 {
+        init_chunk_buf(mut b)
+    }
+
+    let t_delta: u64 = 0u64
+    let bf: u8 = st.bit_free
+    let ld: u8 = st.leading
+    let tr: u8 = st.trailing
+
+    if num == 0u16 {
+        write_varint_aligned(mut b, t)
+        b.push_u64_be(v_bits)
+        bf = 0u8
+    } else if num == 1u16 {
+        t_delta = (t - st.last_t).to_u64()
+        write_uvarint_aligned(mut b, t_delta)
+        xor_write_val(mut b, mut bf, v_bits, st.last_v_bits, mut ld, mut tr)
+    } else {
+        t_delta = (t - st.last_t).to_u64()
+        let dod: i64 = (t_delta - st.last_t_delta).to_i64()
+        if dod == 0i64 {
+            write_bit(mut b, mut bf, false)
+        } else if in_bit_range(dod, -8191i64, 8192i64) {
+            // 0b10 (2 bits) + 14-bit dod = 16 bits
+            let packed: u64 = (0b10u64 << 14u64) | (dod.to_u64() & 0x3fffu64)
+            write_bits(mut b, mut bf, packed, 16u64)
+        } else if in_bit_range(dod, -65535i64, 65536i64) {
+            // 0b110 (3 bits) + 17-bit dod = 20 bits
+            let packed: u64 = (0b110u64 << 17u64) | (dod.to_u64() & 0x1ffffu64)
+            write_bits(mut b, mut bf, packed, 20u64)
+        } else if in_bit_range(dod, -524287i64, 524288i64) {
+            // 0b1110 (4 bits) + 20-bit dod = 24 bits
+            let packed: u64 = (0b1110u64 << 20u64) | (dod.to_u64() & 0xfffffu64)
+            write_bits(mut b, mut bf, packed, 24u64)
+        } else {
+            write_bits(mut b, mut bf, 0b1111u64, 4u64)
+            write_bits(mut b, mut bf, dod.to_u64(), 64u64)
+        }
+        xor_write_val(mut b, mut bf, v_bits, st.last_v_bits, mut ld, mut tr)
+    }
+
+    st.last_t = t
+    st.last_v_bits = v_bits
+    st.last_t_delta = t_delta
+    st.leading = ld
+    st.trailing = tr
+    st.bit_free = bf
+    let next_num: u16 = num + 1u16
+    st.num_samples = next_num
+    b.put_u16_be(0u64, next_num)
+}
+
+pub const SLAB_CHUNK_STRIDE: u64 = 80u64
+pub const SLAB_CHUNK_PROMOTE_AT: u8 = 60u8 // max 1 Gorilla sample = 19 bytes; 60 + 19 = 79 < 80!
+
+@inline
+@overflow(wrap)
+priv fn write_bit_slab(mut slab: [u8], base: u64, mut len: u8, mut free: u8, bit: bool) {
+    if free == 0u8 {
+        slab[base + len.to_u64()] = if bit { 0x80u8 } else { 0u8 }
+        len = len + 1u8
+        free = 7u8
+    } else {
+        free = free - 1u8
+        if bit {
+            let idx: u64 = base + (len - 1u8).to_u64()
+            slab[idx] = slab[idx] | (1u8 << free)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn write_byte_slab(mut slab: [u8], base: u64, mut len: u8, free: u8, byte: u8) {
+    if free == 0u8 {
+        slab[base + len.to_u64()] = byte
+        len = len + 1u8
+    } else {
+        let last_idx: u64 = base + (len - 1u8).to_u64()
+        slab[last_idx] = slab[last_idx] | (byte >> (8u8 - free))
+        slab[base + len.to_u64()] = byte << free
+        len = len + 1u8
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn write_bits_slab(mut slab: [u8], base: u64, mut len: u8, mut free: u8, val: u64, nbits: u8) {
+    if nbits == 0u8 { return }
+    let v: u64 = val << (64u8 - nbits).to_u64()
+    let rem: u8 = nbits
+    while rem >= 8u8 {
+        let byte: u8 = (v >> 56u64).to_u8()
+        write_byte_slab(mut slab, base, mut len, free, byte)
+        v = v << 8u64
+        rem = rem - 8u8
+    }
+    if rem > 0u8 {
+        let top: u8 = (v >> 56u64).to_u8()
+        if free == 0u8 {
+            slab[base + len.to_u64()] = top
+            len = len + 1u8
+            free = 8u8 - rem
+        } else if rem <= free {
+            let last_idx: u64 = base + (len - 1u8).to_u64()
+            slab[last_idx] = slab[last_idx] | (top >> (8u8 - free))
+            free = free - rem
+        } else {
+            let last_idx: u64 = base + (len - 1u8).to_u64()
+            slab[last_idx] = slab[last_idx] | (top >> (8u8 - free))
+            slab[base + len.to_u64()] = top << free
+            len = len + 1u8
+            free = 8u8 - (rem - free)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn write_uvarint_slab(mut slab: [u8], base: u64, mut len: u8, val: u64) {
+    let x: u64 = val
+    while x >= 0x80u64 {
+        slab[base + len.to_u64()] = ((x & 0x7fu64) | 0x80u64).to_u8()
+        len = len + 1u8
+        x = x >> 7u64
+    }
+    slab[base + len.to_u64()] = x.to_u8()
+    len = len + 1u8
+}
+
+@inline
+@overflow(wrap)
+priv fn write_v_delta_slab(
+    mut slab: [u8],
+    base: u64,
+    mut len: u8,
+    mut free: u8,
+    mut leading: u8,
+    mut trailing: u8,
+    v_bits: u64,
+    prev_v_bits: u64,
+) {
+    let v_delta: u64 = v_bits ^ prev_v_bits
+    if v_delta == 0u64 {
+        write_bit_slab(mut slab, base, mut len, mut free, false)
+        return
+    }
+    write_bit_slab(mut slab, base, mut len, mut free, true)
+    let lz: u8 = v_delta.leading_zeros().to_u8()
+    let tz: u8 = v_delta.trailing_zeros().to_u8()
+    if lz >= 32u8 { lz = 31u8 }
+    if leading != 0xffu8 && lz >= leading && tz >= trailing {
+        write_bit_slab(mut slab, base, mut len, mut free, false)
+        let sig_bits: u8 = 64u8 - leading - trailing
+        write_bits_slab(mut slab, base, mut len, mut free, v_delta >> trailing.to_u64(), sig_bits)
+    } else {
+        leading = lz
+        trailing = tz
+        write_bit_slab(mut slab, base, mut len, mut free, true)
+        write_bits_slab(mut slab, base, mut len, mut free, lz.to_u64(), 5u8)
+        let sig_bits: u8 = 64u8 - lz - tz
+        write_bits_slab(mut slab, base, mut len, mut free, (sig_bits & 63u8).to_u64(), 6u8)
+        write_bits_slab(mut slab, base, mut len, mut free, v_delta >> tz.to_u64(), sig_bits)
+    }
+}
+
+/// Bit-exact Prometheus Gorilla XOR (`EncXOR`) encoder writing directly into a flat per-stripe
+/// chunk slab at `slab[base..base+128]` (ZERO per-series heap allocs, ZERO glibc `main_arena`
+/// contention, ZERO stack array copies on query!).
+/// Caller MUST seal once `len >= SLAB_CHUNK_SEAL_AT` (108) so `len + 19 <= 127 < 128`.
+@inline
+@overflow(wrap)
+pub fn append_sample_slab(
+    mut slab: [u8],
+    base: u64,
+    mut len: u8,
+    mut st: XorState,
+    t: i64,
+    v: f64,
+) {
+    let v_bits: u64 = std.f64.to_bits(v)
+    let num: u16 = st.num_samples
+    let next_num: u16 = num + 1u16
+
+    if num == 0u16 {
+        slab[base] = (next_num >> 8u16).to_u8()
+        slab[base + 1u64] = (next_num & 0xffu16).to_u8()
+        len = 2u8
+        let zz: u64 = ((t << 1i64) ^ (t >> 63i64)).to_u64()
+        write_uvarint_slab(mut slab, base, mut len, zz)
+        let o: u64 = base + len.to_u64()
+        slab[o] = (v_bits >> 56u64).to_u8()
+        slab[o + 1u64] = (v_bits >> 48u64).to_u8()
+        slab[o + 2u64] = (v_bits >> 40u64).to_u8()
+        slab[o + 3u64] = (v_bits >> 32u64).to_u8()
+        slab[o + 4u64] = (v_bits >> 24u64).to_u8()
+        slab[o + 5u64] = (v_bits >> 16u64).to_u8()
+        slab[o + 6u64] = (v_bits >> 8u64).to_u8()
+        slab[o + 7u64] = (v_bits & 0xffu64).to_u8()
+        len = len + 8u8
+        st.bit_free = 0u8
+        st.leading = 0xffu8
+        st.trailing = 0u8
+        st.last_t_delta = 0u64
+    } else if num == 1u16 {
+        slab[base] = (next_num >> 8u16).to_u8()
+        slab[base + 1u64] = (next_num & 0xffu16).to_u8()
+        let t_delta: u64 = (t - st.last_t).to_u64()
+        write_uvarint_slab(mut slab, base, mut len, t_delta)
+        st.last_t_delta = t_delta
+        st.bit_free = 0u8
+        write_v_delta_slab(mut slab, base, mut len, mut st.bit_free, mut st.leading, mut st.trailing, v_bits, st.last_v_bits)
+    } else {
+        slab[base] = (next_num >> 8u16).to_u8()
+        slab[base + 1u64] = (next_num & 0xffu16).to_u8()
+        let t_delta: u64 = (t - st.last_t).to_u64()
+        let dod: i64 = (t_delta - st.last_t_delta).to_i64()
+        if dod == 0i64 {
+            write_bit_slab(mut slab, base, mut len, mut st.bit_free, false)
+        } else if dod >= -8191i64 && dod <= 8192i64 {
+            write_bits_slab(mut slab, base, mut len, mut st.bit_free, 0b10u64, 2u8)
+            write_bits_slab(mut slab, base, mut len, mut st.bit_free, dod.to_u64(), 14u8)
+        } else if dod >= -65535i64 && dod <= 65536i64 {
+            write_bits_slab(mut slab, base, mut len, mut st.bit_free, 0b110u64, 3u8)
+            write_bits_slab(mut slab, base, mut len, mut st.bit_free, dod.to_u64(), 17u8)
+        } else if dod >= -524287i64 && dod <= 524288i64 {
+            write_bits_slab(mut slab, base, mut len, mut st.bit_free, 0b1110u64, 4u8)
+            write_bits_slab(mut slab, base, mut len, mut st.bit_free, dod.to_u64(), 20u8)
+        } else {
+            write_bits_slab(mut slab, base, mut len, mut st.bit_free, 0b1111u64, 4u8)
+            write_bits_slab(mut slab, base, mut len, mut st.bit_free, dod.to_u64(), 64u8)
+        }
+        st.last_t_delta = t_delta
+        write_v_delta_slab(mut slab, base, mut len, mut st.bit_free, mut st.leading, mut st.trailing, v_bits, st.last_v_bits)
+    }
+
+    st.last_t = t
+    st.last_v_bits = v_bits
+    st.num_samples = next_num
+}
+
+/// Standalone chunk wrapper for unit tests and verification helpers.
+pub struct XorChunk {
+    pub buf: std.bytes.Bytes
+    pub state: XorState
+}
+
+pub fn XorChunk.new() -> XorChunk {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    init_chunk_buf(mut b)
+    XorChunk { buf: move b, state: XorState.empty() }
+}
+
+pub fn XorChunk.append(mut c: XorChunk, t: i64, v: f64) {
+    let st = c.state
+    append_sample(mut c.buf, mut st, t, v)
+    c.state = st
+}
+
+pub fn XorChunk.num_samples(c: XorChunk) -> u16 {
+    if c.buf.len() < 2u64 { return 0u16 }
+    std.bytes.load_u16_be(c.buf.view_of(), 0u64)
+}
+
+pub fn XorChunk.bytes_view(c: XorChunk) -> [u8] {
+    c.buf.view_of()
+}
+
+/// Zero-allocation Gorilla XOR chunk decoder cursor.
+@derive(Copy)
+pub struct XorIter {
+    pub off: u64
+    pub buf: u64
+    pub valid: u8
+    pub num_total: u16
+    pub num_read: u16
+    pub leading: u8
+    pub trailing: u8
+    pub t: i64
+    pub val_bits: u64
+    pub t_delta: u64
+    pub failed: bool
+}
+
+pub fn XorIter.new(raw: [u8]) -> XorIter {
+    if raw.len() < 2u64 {
+        return XorIter {
+            off: raw.len()
+            buf: 0u64
+            valid: 0u8
+            num_total: 0u16
+            num_read: 0u16
+            leading: 0xffu8
+            trailing: 0u8
+            t: 0i64
+            val_bits: 0u64
+            t_delta: 0u64
+            failed: raw.len() > 0u64
+        }
+    }
+    let total: u16 = std.bytes.load_u16_be(raw, 0u64)
+    XorIter {
+        off: 2u64
+        buf: 0u64
+        valid: 0u8
+        num_total: total
+        num_read: 0u16
+        leading: 0xffu8
+        trailing: 0u8
+        t: 0i64
+        val_bits: 0u64
+        t_delta: 0u64
+        failed: false
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn refill_buf(raw: [u8], mut it: XorIter) -> bool {
+    let n: u64 = raw.len()
+    let off: u64 = it.off
+    if off >= n {
+        return false
+    }
+    let rem: u64 = n - off
+    if rem >= 8u64 {
+        it.buf = std.bytes.load_u64_be(raw, off)
+        it.off = off + 8u64
+        it.valid = 64u8
+        return true
+    }
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rem {
+        w = (w << 8u64) | raw[off + i].to_u64()
+        i += 1u64
+    }
+    it.buf = w
+    it.off = n
+    it.valid = (rem * 8u64).to_u8()
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn read_bit(raw: [u8], mut it: XorIter) -> u64 {
+    if it.valid == 0u8 {
+        if !refill_buf(raw, mut it) {
+            it.failed = true
+            return 0u64
+        }
+    }
+    it.valid -= 1u8
+    (it.buf >> it.valid.to_u64()) & 1u64
+}
+
+/// Reads `nbits` (1..=64) MSB-first from `raw` via `it`.
+@inline
+@overflow(wrap)
+priv fn read_bits(raw: [u8], mut it: XorIter, nbits_u8: u8) -> u64 {
+    let nbits: u64 = nbits_u8.to_u64()
+    if nbits == 0u64 { return 0u64 }
+    if it.valid == 0u8 {
+        if !refill_buf(raw, mut it) {
+            it.failed = true
+            return 0u64
+        }
+    }
+    let valid: u64 = it.valid.to_u64()
+    if nbits <= valid {
+        let mask: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 >> (64u64 - nbits)
+        let rem_valid: u64 = valid - nbits
+        it.valid = rem_valid.to_u8()
+        return (it.buf >> rem_valid) & mask
+    }
+    // Crosses 64-bit buffer boundary: valid is in 1..=63, need is in 1..=63.
+    let mask_hi: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 >> (64u64 - valid)
+    let need: u64 = nbits - valid
+    let v: u64 = (it.buf & mask_hi) << need
+    it.valid = 0u8
+    if !refill_buf(raw, mut it) {
+        it.failed = true
+        return 0u64
+    }
+    let valid2: u64 = it.valid.to_u64()
+    if need > valid2 {
+        it.failed = true
+        return 0u64
+    }
+    let mask_lo: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 >> (64u64 - need)
+    let rem_valid2: u64 = valid2 - need
+    it.valid = rem_valid2.to_u8()
+    v | ((it.buf >> rem_valid2) & mask_lo)
+}
+
+@inline
+@overflow(wrap)
+priv fn read_uvarint_aligned(raw: [u8], mut it: XorIter) -> u64 {
+    let x: u64 = 0u64
+    let s: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 10u64 {
+        let b: u64 = read_bits(raw, mut it, 8u8)
+        if it.failed { return 0u64 }
+        if b < 0x80u64 {
+            if k == 9u64 && b > 1u64 {
+                it.failed = true
+                return 0u64
+            }
+            return x | (b << s)
+        }
+        x = x | ((b & 0x7fu64) << s)
+        s += 7u64
+        k += 1u64
+    }
+    it.failed = true
+    0u64
+}
+
+@inline
+@overflow(wrap)
+priv fn read_varint_aligned(raw: [u8], mut it: XorIter) -> i64 {
+    let ux: u64 = read_uvarint_aligned(raw, mut it)
+    let x: i64 = (ux >> 1u64).to_i64()
+    if (ux & 1u64) != 0u64 {
+        return x ^ -1i64
+    }
+    x
+}
+
+@inline
+@overflow(wrap)
+priv fn xor_read_val(raw: [u8], mut it: XorIter) -> bool {
+    // Fast path directly from register buffer when valid >= 1.
+    if it.valid >= 1u8 {
+        let b0: u64 = (it.buf >> (it.valid.to_u64() - 1u64)) & 1u64
+        if b0 == 0u64 {
+            it.valid -= 1u8
+            return true
+        }
+        if it.leading != 0xffu8 {
+            let mbits: u64 = 64u64 - it.leading.to_u64() - it.trailing.to_u64()
+            if it.valid.to_u64() >= 2u64 + mbits {
+                let b1: u64 = (it.buf >> (it.valid.to_u64() - 2u64)) & 1u64
+                if b1 == 0u64 {
+                    it.valid -= 2u8
+                    let mask: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 >> (64u64 - mbits)
+                    let shift: u64 = it.valid.to_u64() - mbits
+                    let bits: u64 = (it.buf >> shift) & mask
+                    it.valid = shift.to_u8()
+                    it.val_bits = it.val_bits ^ (bits << it.trailing.to_u64())
+                    return true
+                }
+            }
+        }
+    }
+
+    let bit0: u64 = read_bit(raw, mut it)
+    if it.failed { return false }
+    if bit0 == 0u64 { return true }
+
+    let bit1: u64 = read_bit(raw, mut it)
+    if it.failed { return false }
+    let ld: u8 = it.leading
+    let tr: u8 = it.trailing
+    let mbits: u8 = 0u8
+    if bit1 == 0u64 {
+        mbits = (64u64 - ld.to_u64() - tr.to_u64()).to_u8()
+    } else {
+        ld = read_bits(raw, mut it, 5u8).to_u8()
+        if it.failed { return false }
+        mbits = read_bits(raw, mut it, 6u8).to_u8()
+        if it.failed { return false }
+        if mbits == 0u8 {
+            mbits = 64u8
+        }
+        tr = (64u64 - ld.to_u64() - mbits.to_u64()).to_u8()
+        it.leading = ld
+        it.trailing = tr
+    }
+    let bits: u64 = read_bits(raw, mut it, mbits)
+    if it.failed { return false }
+    it.val_bits = it.val_bits ^ (bits << tr.to_u64())
+    true
+}
+
+/// Advances `it` to the next `(t, v)` sample. Returns `true` when a sample is ready at `it.t` / `it.val()`.
+@inline
+@overflow(wrap)
+pub fn XorIter.next(mut it: XorIter, raw: [u8]) -> bool {
+    if it.failed || it.num_read == it.num_total {
+        return false
+    }
+    if it.num_read == 0u16 {
+        let t0: i64 = read_varint_aligned(raw, mut it)
+        if it.failed { return false }
+        let v0: u64 = read_bits(raw, mut it, 64u8)
+        if it.failed { return false }
+        it.t = t0
+        it.val_bits = v0
+        it.num_read = 1u16
+        return true
+    }
+    if it.num_read == 1u16 {
+        let td: u64 = read_uvarint_aligned(raw, mut it)
+        if it.failed { return false }
+        it.t_delta = td
+        it.t = it.t + td.to_i64()
+        if !xor_read_val(raw, mut it) { return false }
+        it.num_read = 2u16
+        return true
+    }
+
+    // Fast path for regular scrape intervals (dod == 0 -> single 0 bit).
+    if it.valid >= 1u8 {
+        if ((it.buf >> (it.valid.to_u64() - 1u64)) & 1u64) == 0u64 {
+            it.valid -= 1u8
+            it.t = it.t + it.t_delta.to_i64()
+            if it.valid >= 1u8 && ((it.buf >> (it.valid.to_u64() - 1u64)) & 1u64) == 0u64 {
+                it.valid -= 1u8
+                it.num_read += 1u16
+                return true
+            }
+            if !xor_read_val(raw, mut it) { return false }
+            it.num_read += 1u16
+            return true
+        }
+    }
+
+    // Read delta-of-delta prefix (up to 4 bits).
+    let d: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 4u64 {
+        d = d << 1u64
+        let b: u64 = read_bit(raw, mut it)
+        if it.failed { return false }
+        if b == 0u64 { break }
+        d = d | 1u64
+        k += 1u64
+    }
+
+    let sz: u8 = 0u8
+    let dod: i64 = 0i64
+    if d == 0b10u64 {
+        sz = 14u8
+    } else if d == 0b110u64 {
+        sz = 17u8
+    } else if d == 0b1110u64 {
+        sz = 20u8
+    } else if d == 0b1111u64 {
+        let bits64: u64 = read_bits(raw, mut it, 64u8)
+        if it.failed { return false }
+        dod = bits64.to_i64()
+    }
+
+    if sz != 0u8 {
+        let bits: u64 = read_bits(raw, mut it, sz)
+        if it.failed { return false }
+        let half: u64 = 1u64 << (sz.to_u64() - 1u64)
+        if bits > half {
+            bits = bits - (1u64 << sz.to_u64())
+        }
+        dod = bits.to_i64()
+    }
+
+    it.t_delta = (it.t_delta.to_i64() + dod).to_u64()
+    it.t = it.t + it.t_delta.to_i64()
+    if !xor_read_val(raw, mut it) { return false }
+    it.num_read += 1u16
+    true
+}
+
+@inline
+pub fn XorIter.val(it: XorIter) -> f64 {
+    std.f64.from_bits(it.val_bits)
+}
+
+/// Per-series streaming accumulator for range aggregations (`sum`, `avg`, `min`, `max`, `count`, `rate`).
+pub struct SeriesAggAcc {
+    pub count: u64
+    pub sum: f64
+    pub min_v: f64
+    pub max_v: f64
+    pub first_t: i64
+    pub first_v: f64
+    pub last_t: i64
+    pub last_v: f64
+    pub series_increase: f64
+}
+
+pub fn SeriesAggAcc.empty() -> SeriesAggAcc {
+    SeriesAggAcc {
+        count: 0u64
+        sum: 0.0
+        min_v: std.f64.INFINITY
+        max_v: std.f64.NEG_INFINITY
+        first_t: 0i64
+        first_v: 0.0
+        last_t: 0i64
+        last_v: 0.0
+        series_increase: 0.0
+    }
+}
+
+/// Decodes `raw` XOR chunk directly into `acc` for samples within `[mint, maxt]` (inclusive),
+/// with zero heap allocation, peeled samples 0 & 1, register-resident bit buffer, and early exit on `t > maxt`.
+@inline(never)
+@overflow(wrap)
+pub fn scan_chunk_range_mode(raw: [u8], mint: i64, maxt: i64, compute_rate: bool, mut acc: SeriesAggAcc) {
+    let n: u64 = raw.len()
+    if n < 2u64 || n > (1u64 << 60) { return }
+    let num_total: u64 = std.bytes.load_u16_be(raw, 0u64).to_u64()
+    if num_total == 0u64 { return }
+
+    // Sample 0: aligned signed ZigZag varint t0 + 64-bit BE v0.
+    let off: u64 = 2u64
+    let ux0: u64 = 0u64
+    let sh0: u64 = 0u64
+    let k0: u64 = 0u64
+    let ok0: bool = false
+    while k0 < 10u64 && off < n {
+        let b: u64 = raw[off].to_u64()
+        off += 1u64
+        if b < 0x80u64 {
+            ux0 = ux0 | (b << sh0)
+            ok0 = true
+            break
+        }
+        ux0 = ux0 | ((b & 0x7fu64) << sh0)
+        sh0 += 7u64
+        k0 += 1u64
+    }
+    if !ok0 || n - off < 8u64 { return }
+    let t: i64 = (ux0 >> 1u64).to_i64()
+    if (ux0 & 1u64) != 0u64 { t = t ^ -1i64 }
+    let val_bits: u64 = std.bytes.load_u64_be(raw, off)
+    off += 8u64
+
+    if t > maxt { return }
+    if t >= mint {
+        let v0: f64 = std.f64.from_bits(val_bits)
+        if acc.count == 0u64 {
+            acc.first_t = t
+            acc.first_v = v0
+            acc.last_t = t
+            acc.last_v = v0
+            acc.sum = v0
+            acc.min_v = v0
+            acc.max_v = v0
+            acc.count = 1u64
+        } else {
+            if compute_rate {
+                if v0 >= acc.last_v { acc.series_increase += v0 - acc.last_v }
+                else { acc.series_increase += v0 }
+            }
+            acc.last_t = t
+            acc.last_v = v0
+            acc.sum += v0
+            if v0 < acc.min_v { acc.min_v = v0 }
+            if v0 > acc.max_v { acc.max_v = v0 }
+            acc.count += 1u64
+        }
+    }
+    if num_total == 1u64 { return }
+
+    // Sample 1: aligned uvarint tDelta + XOR value.
+    let t_delta: u64 = 0u64
+    let sh1: u64 = 0u64
+    let k1: u64 = 0u64
+    let ok1: bool = false
+    while k1 < 10u64 && off < n {
+        let b: u64 = raw[off].to_u64()
+        off += 1u64
+        if b < 0x80u64 {
+            t_delta = t_delta | (b << sh1)
+            ok1 = true
+            break
+        }
+        t_delta = t_delta | ((b & 0x7fu64) << sh1)
+        sh1 += 7u64
+        k1 += 1u64
+    }
+    if !ok1 { return }
+
+    // Hand off bitstream decoding from sample 1 onward with hot register bit-buffer.
+    let it = XorIter {
+        off: off
+        buf: 0u64
+        valid: 0u8
+        num_total: num_total.to_u16()
+        num_read: 1u16
+        leading: 0xffu8
+        trailing: 0u8
+        t: t + t_delta.to_i64()
+        val_bits: val_bits
+        t_delta: t_delta
+        failed: false
+    }
+    if !xor_read_val(raw, mut it) { return }
+    it.num_read = 2u16
+
+    // Record sample 1.
+    let t1: i64 = it.t
+    if t1 > maxt { return }
+    if t1 >= mint {
+        let v1: f64 = std.f64.from_bits(it.val_bits)
+        if acc.count == 0u64 {
+            acc.first_t = t1
+            acc.first_v = v1
+            acc.last_t = t1
+            acc.last_v = v1
+            acc.sum = v1
+            acc.min_v = v1
+            acc.max_v = v1
+            acc.count = 1u64
+        } else {
+            if compute_rate {
+                if v1 >= acc.last_v { acc.series_increase += v1 - acc.last_v }
+                else { acc.series_increase += v1 }
+            }
+            acc.last_t = t1
+            acc.last_v = v1
+            acc.sum += v1
+            if v1 < acc.min_v { acc.min_v = v1 }
+            if v1 > acc.max_v { acc.max_v = v1 }
+            acc.count += 1u64
+        }
+    }
+
+    // Tight register-resident loop for samples 2..num_total using an MSB-aligned 64-bit bit reservoir.
+    // Maintaining `bval >= 32` via single 32-bit BE refills handles BOTH dod==0 AND jittered 14-bit DoD
+    // (`0b10` + 14b = 16 bits) plus unchanged/reused/new XOR values completely in registers!
+    let rem_samples: u64 = num_total - 2u64
+    let cnt: u64 = acc.count
+    let sum: f64 = acc.sum
+    let min_v: f64 = acc.min_v
+    let max_v: f64 = acc.max_v
+    let first_t: i64 = acc.first_t
+    let first_v: f64 = acc.first_v
+    let last_t: i64 = acc.last_t
+    let last_v: f64 = acc.last_v
+    let sinc: f64 = acc.series_increase
+
+    let cur_t: i64 = it.t
+    let cur_td: u64 = it.t_delta
+    let cur_vbits: u64 = it.val_bits
+    let ld: u64 = it.leading.to_u64()
+    let tr: u64 = it.trailing.to_u64()
+    let bval: u64 = it.valid.to_u64()
+    // Convert `it.buf` (right-aligned `bval` valid bits) into MSB-aligned reservoir `resv`.
+    let resv: u64 = if bval == 0u64 { 0u64 } else { it.buf << (64u64 - bval) }
+    let boff: u64 = it.off
+
+    let s_i: u64 = 0u64
+    while s_i < rem_samples {
+        // Refill MSB-aligned bit reservoir up to 64 bits (fast 32-bit BE refill when >= 4 bytes remain).
+        if bval <= 32u64 {
+            if n - boff >= 4u64 {
+                let w32: u64 = std.bytes.load_u32_be(raw, boff).to_u64()
+                resv = resv | (w32 << (32u64 - bval))
+                boff += 4u64
+                bval += 32u64
+            } else {
+                while bval <= 56u64 && boff < n {
+                    resv = resv | (raw[boff].to_u64() << (56u64 - bval))
+                    boff += 1u64
+                    bval += 8u64
+                }
+            }
+        }
+        if bval == 0u64 { break }
+
+        // 1. Decode timestamp delta-of-delta in registers.
+        if (resv >> 63u64) == 0u64 {
+            // dod == 0 (1 bit: 0)
+            resv = resv << 1u64
+            bval -= 1u64
+            cur_t = cur_t + cur_td.to_i64()
+        } else {
+            let top4: u64 = resv >> 60u64
+            if top4 < 12u64 {
+                // 0b10xx -> 14-bit DoD (16 bits total, handles 99%+ of jittered scrape timestamps!)
+                if bval < 16u64 { break }
+                let bits14: u64 = (resv >> 48u64) & 0x3fffu64
+                resv = resv << 16u64
+                bval -= 16u64
+                let dod14: i64 = if bits14 > 8192u64 { (bits14 - 16384u64).to_i64() } else { bits14.to_i64() }
+                cur_td = (cur_td.to_i64() + dod14).to_u64()
+                cur_t = cur_t + cur_td.to_i64()
+            } else if top4 < 14u64 {
+                // 0b110x -> 17-bit DoD (20 bits total)
+                if bval < 20u64 { break }
+                let bits17: u64 = (resv >> 44u64) & 0x1ffffu64
+                resv = resv << 20u64
+                bval -= 20u64
+                let dod17: i64 = if bits17 > 65536u64 { (bits17 - 131072u64).to_i64() } else { bits17.to_i64() }
+                cur_td = (cur_td.to_i64() + dod17).to_u64()
+                cur_t = cur_t + cur_td.to_i64()
+            } else if top4 == 14u64 {
+                // 0b1110 -> 20-bit DoD (24 bits total)
+                if bval < 24u64 { break }
+                let bits20: u64 = (resv >> 40u64) & 0xfffffu64
+                resv = resv << 24u64
+                bval -= 24u64
+                let dod20: i64 = if bits20 > 524288u64 { (bits20 - 1048576u64).to_i64() } else { bits20.to_i64() }
+                cur_td = (cur_td.to_i64() + dod20).to_u64()
+                cur_t = cur_t + cur_td.to_i64()
+            } else {
+                // 0b1111 -> 64-bit DoD escape (cold path)
+                if bval < 4u64 { break }
+                resv = resv << 4u64
+                bval -= 4u64
+                // Refill and pull 64 bits across two halves.
+                if bval <= 32u64 {
+                    if n - boff >= 4u64 {
+                        resv = resv | (std.bytes.load_u32_be(raw, boff).to_u64() << (32u64 - bval))
+                        boff += 4u64
+                        bval += 32u64
+                    } else {
+                        while bval <= 56u64 && boff < n {
+                            resv = resv | (raw[boff].to_u64() << (56u64 - bval))
+                            boff += 1u64
+                            bval += 8u64
+                        }
+                    }
+                }
+                if bval < 32u64 { break }
+                let hi32: u64 = resv >> 32u64
+                resv = resv << 32u64
+                bval -= 32u64
+                if bval <= 32u64 {
+                    if n - boff >= 4u64 {
+                        resv = resv | (std.bytes.load_u32_be(raw, boff).to_u64() << (32u64 - bval))
+                        boff += 4u64
+                        bval += 32u64
+                    } else {
+                        while bval <= 56u64 && boff < n {
+                            resv = resv | (raw[boff].to_u64() << (56u64 - bval))
+                            boff += 1u64
+                            bval += 8u64
+                        }
+                    }
+                }
+                if bval < 32u64 { break }
+                let lo32: u64 = resv >> 32u64
+                resv = resv << 32u64
+                bval -= 32u64
+                let dod64: i64 = ((hi32 << 32u64) | lo32).to_i64()
+                cur_td = (cur_td.to_i64() + dod64).to_u64()
+                cur_t = cur_t + cur_td.to_i64()
+            }
+        }
+
+        // Top up bit reservoir before XOR value decode (guarantees >= 32 bits valid when >= 4B remain).
+        if bval <= 32u64 {
+            if n - boff >= 4u64 {
+                let w32: u64 = std.bytes.load_u32_be(raw, boff).to_u64()
+                resv = resv | (w32 << (32u64 - bval))
+                boff += 4u64
+                bval += 32u64
+            } else {
+                while bval <= 56u64 && boff < n {
+                    resv = resv | (raw[boff].to_u64() << (56u64 - bval))
+                    boff += 1u64
+                    bval += 8u64
+                }
+            }
+        }
+        if bval == 0u64 { break }
+
+        // 2. Decode XOR value completely in registers.
+        if (resv >> 63u64) == 0u64 {
+            // Unchanged value (single 0 bit)
+            resv = resv << 1u64
+            bval -= 1u64
+        } else {
+            if bval < 2u64 { break }
+            let new_block: bool = ((resv >> 62u64) & 1u64) != 0u64
+            let mbits: u64 = 0u64
+            if !new_block {
+                resv = resv << 2u64
+                bval -= 2u64
+                mbits = 64u64 - ld - tr
+            } else {
+                // 2 control bits + 5 leading + 6 sigbits = 13 bits total
+                if bval < 13u64 { break }
+                ld = (resv >> 57u64) & 31u64
+                mbits = (resv >> 51u64) & 63u64
+                resv = resv << 13u64
+                bval -= 13u64
+                if mbits == 0u64 { mbits = 64u64 }
+                tr = 64u64 - ld - mbits
+            }
+
+            // Read `mbits` (1..=64) from reservoir (refilling if needed).
+            if mbits <= bval {
+                let vbits: u64 = resv >> (64u64 - mbits)
+                resv = if mbits == 64u64 { 0u64 } else { resv << mbits }
+                bval -= mbits
+                cur_vbits = cur_vbits ^ (vbits << tr)
+            } else {
+                // Split across reservoir refill: `bval` is in 0..=63, `need = mbits - bval` is in 1..=64.
+                let hi_cnt: u64 = bval
+                let need: u64 = mbits - hi_cnt
+                let hi_part: u64 = if hi_cnt == 0u64 { 0u64 } else { (resv >> (64u64 - hi_cnt)) << need }
+                resv = 0u64
+                bval = 0u64
+                if n - boff >= 8u64 {
+                    resv = std.bytes.load_u64_be(raw, boff)
+                    boff += 8u64
+                    bval = 64u64
+                } else {
+                    while boff < n {
+                        resv = resv | (raw[boff].to_u64() << (56u64 - bval))
+                        boff += 1u64
+                        bval += 8u64
+                    }
+                }
+                if need > bval { break }
+                let lo_part: u64 = resv >> (64u64 - need)
+                resv = if need == 64u64 { 0u64 } else { resv << need }
+                bval -= need
+                cur_vbits = cur_vbits ^ ((hi_part | lo_part) << tr)
+            }
+        }
+
+        if cur_t > maxt { break }
+        if cur_t >= mint {
+            let v: f64 = std.f64.from_bits(cur_vbits)
+            if cnt == 0u64 {
+                first_t = cur_t
+                first_v = v
+                last_t = cur_t
+                last_v = v
+                sum = v
+                min_v = v
+                max_v = v
+                cnt = 1u64
+            } else {
+                if compute_rate {
+                    if v >= last_v { sinc += v - last_v }
+                    else { sinc += v }
+                }
+                last_t = cur_t
+                last_v = v
+                sum += v
+                if v < min_v { min_v = v }
+                if v > max_v { max_v = v }
+                cnt += 1u64
+            }
+        }
+        s_i += 1u64
+    }
+
+    acc.count = cnt
+    acc.sum = sum
+    acc.min_v = min_v
+    acc.max_v = max_v
+    acc.first_t = first_t
+    acc.first_v = first_v
+    acc.last_t = last_t
+    acc.last_v = last_v
+    acc.series_increase = sinc
+}
+
+/// Decodes `raw` XOR chunk into `acc` (with counter-reset tracking enabled).
+@inline
+pub fn scan_chunk_range(raw: [u8], mint: i64, maxt: i64, mut acc: SeriesAggAcc) {
+    scan_chunk_range_mode(raw, mint, maxt, true, mut acc)
+}
+
+/// Computes counter rate `series_increase / ((last_t - first_t) / 1000.0)` matching Prometheus reset semantics.
+/// Returns `.None` when fewer than 2 samples or `last_t <= first_t`.
+pub fn SeriesAggAcc.rate_raw(acc: SeriesAggAcc) -> Option<f64> {
+    if acc.count < 2u64 || acc.last_t <= acc.first_t {
+        return .None
+    }
+    let dt_s: f64 = (acc.last_t - acc.first_t).to_f64() / 1000.0
+    .Some(acc.series_increase / dt_s)
+}
+
+/// Computes Prometheus PromQL `extrapolatedRate` over `[mint, maxt]` (milliseconds).
+pub fn SeriesAggAcc.rate_promql(acc: SeriesAggAcc, mint: i64, maxt: i64) -> Option<f64> {
+    if acc.count < 2u64 || acc.last_t <= acc.first_t || maxt <= mint {
+        return .None
+    }
+    let result_value: f64 = acc.series_increase
+    let duration_to_start: f64 = (acc.first_t - mint).to_f64() / 1000.0
+    let duration_to_end: f64 = (maxt - acc.last_t).to_f64() / 1000.0
+    let sampled_interval: f64 = (acc.last_t - acc.first_t).to_f64() / 1000.0
+    let avg_duration: f64 = sampled_interval / (acc.count - 1u64).to_f64()
+
+    let dur_start: f64 = duration_to_start
+    if result_value > 0.0 && acc.first_v >= 0.0 {
+        let zero_cutoff: f64 = sampled_interval * (acc.first_v / result_value)
+        if zero_cutoff < dur_start {
+            dur_start = zero_cutoff
+        }
+    }
+    let extrapolate_threshold: f64 = avg_duration * 1.1
+    let extrapolate_to_interval: f64 = sampled_interval
+    if dur_start < extrapolate_threshold {
+        extrapolate_to_interval += dur_start
+    } else {
+        extrapolate_to_interval += avg_duration / 2.0
+    }
+    if duration_to_end < extrapolate_threshold {
+        extrapolate_to_interval += duration_to_end
+    } else {
+        extrapolate_to_interval += avg_duration / 2.0
+    }
+    let factor: f64 = extrapolate_to_interval / sampled_interval
+    let range_s: f64 = (maxt - mint).to_f64() / 1000.0
+    .Some((result_value * factor) / range_s)
+}

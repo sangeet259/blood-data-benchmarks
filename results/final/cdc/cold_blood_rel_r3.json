@@ -1,0 +1,15 @@
+{
+  "label": "cdc_blood_rel_cold_r3",
+  "cmd": "taskset -c 0 /home/antigravity/blood-bench/cdc-bench/cdc-blood/bin/cdc-blood-rel run --config /home/antigravity/blood-bench/cdc-bench/baseline/config/pipeline.json --input /home/antigravity/blood-bench/verify-report/final/cdc/one_line.ndjson --output /home/antigravity/blood-bench/verify-report/final/cdc/cs_out.ndjson --threads 1",
+  "input_events": 1,
+  "input_bytes": 700,
+  "output_events": 1,
+  "output_bytes": 322,
+  "elapsed_ms": 5.468,
+  "input_events_per_sec": 182.87,
+  "input_mb_per_sec": 0.12,
+  "peak_rss_kib": 9856,
+  "peak_rss_mib": 9.62,
+  "user_cpu_ms": 0.0,
+  "sys_cpu_ms": 4.68
+}

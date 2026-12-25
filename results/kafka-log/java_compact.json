@@ -1,0 +1,21 @@
+{
+  "engine": "apache-kafka-4.4.0-log-cleaner",
+  "java_version": "21.0.13.0.3",
+  "src_partition_dir": "/home/antigravity/blood-bench/baselines/kafka/data-full/bench-compact-0",
+  "compacted_dir": "/home/antigravity/blood-bench/verify-report/kafka-log/work-java-compact/bench-compact-0",
+  "input_bytes": 269553125,
+  "compacted_bytes": 27655443,
+  "warmup_iters": 1,
+  "bench_iters": 3,
+  "surviving_records": 99993,
+  "surviving_live": 95093,
+  "surviving_tombstones": 4900,
+  "sha256_compacted_with_tombstones": "efc44f4557a0781796bcde9260f81bc01e167eb6df991fd134318efaceacd3bc",
+  "sha256_compacted_live_only": "03143f8e828f88f2c3df4f6a316b1ab1823d46136a73a3984fc1803ea444a6b3",
+  "median_ms": 1663.503,
+  "min_ms": 1578.223,
+  "max_ms": 2026.435,
+  "input_mb_per_sec": 154.53,
+  "vm_rss_mib": 874.51,
+  "vm_hwm_mib": 874.51
+}

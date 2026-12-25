@@ -1,0 +1,539 @@
+/// Unit tests, wire protocol round-trip tests, `std.sim.SimDisk` + `std.sys.SimFs` crash/fault-injection
+/// tests, and `pkg/verify` exhaustive finite-state model checking for `kafka-blood`.
+namespace kafka_blood
+
+priv fn make_test_batch(base_off: i64, base_ts: i64, n_recs: u64, key_pfx: str) -> std.bytes.Bytes {
+    let recs: Vec<OwnedRecord> = []
+    for i in 0u64..n_recs {
+        let k: Vec<u8> = std.bytes.of_str("${key_pfx}${i}")
+        let v: Vec<u8> = std.bytes.of_str("payload-value-${base_off}-${i}")
+        recs.push(OwnedRecord {
+            offset_delta: i.to_i32(),
+            ts_delta: (i * 10u64).to_i64(),
+            has_key: true,
+            key: k,
+            has_val: true,
+            val: v,
+        })
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    build_record_batch(base_off, base_ts, recs.view_of(), mut out)
+    out
+}
+
+test "zigzag varint32 and varint64 round-trip including Kafka negative sentinels" {
+    let vals32: [i32; 8] = [0i32, -1i32, 1i32, -2i32, 2i32, 127i32, -128i32, 1_000_000i32]
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..8u64 {
+        write_varint32(mut buf, vals32[i])
+    }
+    let pos: u64 = 0u64
+    let d: [u8] = buf.view_of()
+    for i in 0u64..8u64 {
+        let got: i32 = read_varint32(d, mut pos, d.len())?
+        assert got == vals32[i]
+    }
+    assert pos == d.len()
+    // Verify exact Kafka zigzag byte values: -1 -> 0x01, 0 -> 0x00, 1 -> 0x02
+    assert d[0u64] == 0u8 && d[1u64] == 1u8 && d[2u64] == 2u8 && d[3u64] == 3u8
+}
+
+test "RecordBatch v2 build, CRC32C verify, in-place baseOffset patch, and scan" {
+    let b: std.bytes.Bytes = make_test_batch(0i64, 1_700_000_000_000i64, 10u64, "acct-")
+    let raw: [u8] = b.slice_mut(0u64, b.len())
+    let (next_off, bcnt, rcnt) = validate_and_patch_batches(mut raw, 42i64, 3i32)?
+    assert next_off == 52i64
+    assert bcnt == 1u64
+    assert rcnt == 10u64
+    // Patched baseOffset must NOT break CRC-32C (CRC starts at byte 21)
+    let hdr: BatchHeader = parse_batch_header(raw, 0u64)?
+    assert hdr.base_offset == 42i64
+    assert hdr.leader_epoch == 3i32
+    assert verify_batch_crc(raw, 0u64, hdr)
+
+    // Corrupting a payload byte MUST fail CRC-32C
+    raw[raw.len() - 1u64] = raw[raw.len() - 1u64] ^ 0x01u8
+    assert !verify_batch_crc(raw, 0u64, hdr)
+}
+
+test "parallel scan_log_bytes matches single-threaded scan and compact drops superseded keys" {
+    // Build 40 batches x 50 records = 2000 records across 100 unique keys (20 versions per key, 10% tombstones)
+    let log_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let off: i64 = 0i64
+    for bi in 0u64..40u64 {
+        let recs: Vec<OwnedRecord> = []
+        for ri in 0u64..50u64 {
+            let gid: u64 = bi * 50u64 + ri
+            let key_id: u64 = gid % 100u64
+            let pfx: str = if key_id < 25u64 { "acct-" } else { "evnt-" }
+            let k: Vec<u8> = std.bytes.of_str("${pfx}${key_id}")
+            let is_tomb: bool = bi == 39u64 && (key_id % 10u64 == 0u64)
+            let v: Vec<u8> = if is_tomb { [] } else { std.bytes.of_str("val-batch-${bi}-key-${key_id}") }
+            recs.push(OwnedRecord {
+                offset_delta: ri.to_i32(),
+                ts_delta: ri.to_i64(),
+                has_key: true,
+                key: k,
+                has_val: !is_tomb,
+                val: v,
+            })
+        }
+        build_record_batch(off, 1_700_000_000_000i64 + bi.to_i64() * 1000i64, recs.view_of(), mut log_buf)
+        off += 50i64
+    }
+
+    provide { std.tasks.PoolTasks } {
+        let pfx: [u8] = b"acct-"
+        let s1: ScanStats = scan_log_bytes(log_buf.view_of(), pfx, true, 1u64)?
+        let s4: ScanStats = scan_log_bytes(log_buf.view_of(), pfx, true, 4u64)?
+        assert s1 == s4
+        assert s1.batches == 40u64
+        assert s1.records == 2000u64
+        assert s1.matched == 500u64 // 25 of 100 keys x 20 versions
+        assert s1.first_offset == 0i64 && s1.last_offset == 1999i64
+
+        // Compact retaining tombstones: 100 unique keys survive (95 live + 5 tombstones)
+        let (comp_keep, idx_keep, cs_keep) = compact_log_bytes(log_buf.view_of(), false, 16_384u64, 4096u64)?
+        assert cs_keep.in_records == 2000u64
+        assert cs_keep.unique_keys == 100u64
+        assert cs_keep.out_records == 100u64
+        assert cs_keep.dropped_records == 1900u64
+        assert idx_keep.len() >= 1u64
+        // Verify compacted log scans cleanly with 100% valid CRC-32C and exact preserved offsets!
+        let sc: ScanStats = scan_log_bytes(comp_keep.view_of(), pfx, true, 1u64)?
+        assert sc.records == 100u64 && sc.matched == 25u64 && sc.first_offset == 1900i64 && sc.last_offset == 1999i64
+
+        // Compact dropping tombstones: 5 tombstones (keys 50,60,70,80,90 from last batch? Actually keys 50..99 in bi=39!)
+        let (comp_drop, _idx_drop, cs_drop) = compact_log_bytes(log_buf.view_of(), true, 16_384u64, 4096u64)?
+        assert cs_drop.tombstones_dropped == 5u64
+        assert cs_drop.out_records == 95u64
+        let sd: ScanStats = scan_log_bytes(comp_drop.view_of(), pfx, false, 1u64)?
+        assert sd.records == 95u64 && sd.tombstones == 0u64
+    }
+}
+
+test "wire protocol end-to-end: ApiVersions, Metadata, InitProducerId, Produce v9, ListOffsets v7, Fetch v12 sendfile" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let b: BrokerState = BrokerState.new("/kdata", "127.0.0.1", 9092i32, 1i32, DEFAULT_MAX_SEGMENT_BYTES, 4096u64, FsyncMode.None)?
+            defer BrokerState.close(move b)
+
+            // 1. ApiVersions v3 (flexible request header v2, Response Header v0!)
+            let req1: std.bytes.Bytes = std.bytes.Bytes.new()
+            req1.push_u16_be(18u16) // api_key = ApiVersions
+            req1.push_u16_be(3u16)  // ver = 3
+            req1.push_u32_be(101u32) // corr_id
+            req1.push_u16_be(4u16); req1.push_bytes(b"test") // client_id (legacy i16!)
+            req1.push_byte(0u8) // header tags
+            req1.push_byte(5u8); req1.push_bytes(b"java") // client_software_name
+            req1.push_byte(6u8); req1.push_bytes(b"4.4.0") // client_software_version
+            req1.push_byte(0u8) // body tags
+            let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+            let r1_slice: [u8] = req1.slice_mut(0u64, req1.len())
+            let o1 = dispatch_request(mut b, mut r1_slice, mut resp)?
+            assert o1.send_response && !o1.sendfile.active
+            // Check Response Header v0: [4B len][4B corr_id=101][2B error_code=0]
+            assert read_i32_be(resp.view_of(), 4u64) == 101i32
+            assert read_i16_be(resp.view_of(), 8u64) == 0i16
+
+            // 2. Produce v9 (flexible) with real v2 RecordBatch of 5 records
+            let batch: std.bytes.Bytes = make_test_batch(0i64, 1_700_000_000_000i64, 5u64, "acct-")
+            let req2: std.bytes.Bytes = std.bytes.Bytes.new()
+            req2.push_u16_be(0u16) // Produce
+            req2.push_u16_be(9u16) // v9 flexible
+            req2.push_u32_be(102u32)
+            req2.push_u16_be(4u16); req2.push_bytes(b"prod")
+            req2.push_byte(0u8) // header tags
+            req2.push_byte(0u8) // transactional_id = null
+            req2.push_u16_be(1u16) // acks = 1
+            req2.push_u32_be(5000u32) // timeout_ms
+            req2.push_byte(2u8) // 1 topic (compact array: len+1 = 2)
+            req2.push_byte(7u8); req2.push_bytes(b"orders") // compact str
+            req2.push_byte(2u8) // 1 partition
+            req2.push_u32_be(0u32) // partition 0
+            write_uvarint32(mut req2, (batch.len() + 1u64).to_u32())
+            req2.push_bytes(batch.view_of())
+            req2.push_byte(0u8) // part tag
+            req2.push_byte(0u8) // topic tag
+            req2.push_byte(0u8) // req tag
+
+            resp.clear()
+            let r2_slice: [u8] = req2.slice_mut(0u64, req2.len())
+            let o2 = dispatch_request(mut b, mut r2_slice, mut resp)?
+            assert o2.send_response && !o2.sendfile.active
+            assert b.total_records_appended == 5u64
+            assert b.partitions[0u64].leo == 5i64
+
+            // 3. Fetch v12 (flexible) -> must return active zero-copy SendfilePlan matching exact batch length!
+            let req3: std.bytes.Bytes = std.bytes.Bytes.new()
+            req3.push_u16_be(1u16) // Fetch
+            req3.push_u16_be(12u16) // v12 flexible
+            req3.push_u32_be(103u32)
+            req3.push_u16_be(4u16); req3.push_bytes(b"cons")
+            req3.push_byte(0u8) // header tags
+            req3.push_u32_be(0xffff_ffffu32) // replica_id = -1
+            req3.push_u32_be(100u32) // max_wait
+            req3.push_u32_be(1u32) // min_bytes
+            req3.push_u32_be(1_048_576u32) // max_bytes
+            req3.push_byte(0u8) // isolation_level
+            req3.push_u32_be(0u32) // session_id
+            req3.push_u32_be(0xffff_ffffu32) // session_epoch = -1
+            req3.push_byte(2u8) // 1 topic
+            req3.push_byte(7u8); req3.push_bytes(b"orders")
+            req3.push_byte(2u8) // 1 partition
+            req3.push_u32_be(0u32) // partition 0
+            req3.push_u32_be(0xffff_ffffu32) // current_leader_epoch = -1
+            req3.push_u64_be(0u64) // fetch_offset = 0
+            req3.push_u32_be(0xffff_ffffu32) // last_fetched_epoch = -1
+            req3.push_u64_be(0xffff_ffff_ffff_ffffu64) // log_start_offset = -1
+            req3.push_u32_be(1_048_576u32) // partition_max_bytes
+            req3.push_byte(0u8) // part tag
+            req3.push_byte(0u8) // topic tag
+            req3.push_byte(1u8) // forgotten_topics = empty
+            req3.push_byte(1u8) // rack_id = ""
+            req3.push_byte(0u8) // req tag
+
+            resp.clear()
+            let r3_slice: [u8] = req3.slice_mut(0u64, req3.len())
+            let o3 = dispatch_request(mut b, mut r3_slice, mut resp)?
+            assert o3.send_response
+            assert o3.sendfile.active
+            assert o3.sendfile.file_off == 0u64
+            assert o3.sendfile.file_len == batch.len()
+            assert o3.sendfile.suffix_zeros == 3u64
+        }
+    }
+}
+
+test "sparse .index lookup_fetch handles sequential cursor, mid-interval random seeks, and KIP-74 small max_bytes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            // index_interval = 1024 bytes, append 40 batches x 5 recs (~200 B each -> ~8 KiB total, ~8 sparse entries)
+            let p: PartitionLog = PartitionLog.open("sp", 0i32, "/sparselog", DEFAULT_MAX_SEGMENT_BYTES, 1024u64, FsyncMode.None)?
+            defer PartitionLog.close(move p)
+            let batch_positions: Vec<u64> = []
+            let batch_lens: Vec<u64> = []
+            for bi in 0u64..40u64 {
+                batch_positions.push(p.metas[0u64].size)
+                let b: std.bytes.Bytes = make_test_batch(0i64, 1_700_000_000_000i64 + bi.to_i64(), 5u64, "sp-")
+                batch_lens.push(b.len())
+                let bs: [u8] = b.slice_mut(0u64, b.len())
+                let _ = p.append_batches(mut bs)?
+            }
+            // Sparse index MUST be much smaller than 40 batches!
+            assert p.metas[0u64].index_entries.len() < 20u64
+            assert p.leo == 200i64
+
+            // 1. Sequential multi-chunk Fetch with max_bytes = 2500 must cover all 200 records on whole-batch boundaries
+            let cur_off: i64 = 0i64
+            let fetched_recs: u64 = 0u64
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let scratch: Vec<u8> = []
+            let empty_pfx: [u8] = b""
+            while cur_off < p.leo {
+                let (seg_idx, foff, flen) = p.lookup_fetch(cur_off, 2500u64)
+                assert flen > 0u64
+                buf.clear()
+                let got: u64 = std.sys.Fs.read_at(p.log_fds[seg_idx], foff, flen, mut buf)?
+                assert got == flen
+                let stats: ScanStats = ScanStats {}
+                let pos: u64 = 0u64
+                while pos < buf.len() {
+                    pos = scan_one_batch(buf.view_of(), pos, empty_pfx, false, mut stats, mut scratch)?
+                }
+                assert stats.records > 0u64
+                fetched_recs += stats.records
+                cur_off = stats.last_offset + 1i64
+            }
+            assert fetched_recs == 200u64
+
+            // 2. Random mid-interval seek to offset 73 (inside batch 14 covering offsets 70..74)
+            let (_s2, foff2, flen2) = p.lookup_fetch(73i64, 100u64) // max_bytes < 1 batch -> KIP-74 returns exact 1 batch!
+            assert foff2 == batch_positions[14u64]
+            assert flen2 == batch_lens[14u64]
+        }
+    }
+}
+
+// ============================================================================
+// Blood-Native Reliability Proof #1: Deterministic SimDisk / SimFs Crash & Fault Injection
+// ============================================================================
+
+priv fn simdisk_crash_round(seed: u64) needs { std.test.Asserts } fails { SegmentError, BatchError } {
+    provide { std.sim.SimDisk } {
+        let committed_batches: u64 = (seed % 4u64) + 1u64
+        let expected_leo: i64 = (committed_batches * 4u64).to_i64()
+
+        provide { std.sys.SimFs } {
+            let p: PartitionLog = PartitionLog.open("t", 0i32, "/simlog", DEFAULT_MAX_SEGMENT_BYTES, 128u64, FsyncMode.Stable)?
+            defer PartitionLog.close(move p)
+            for bi in 0u64..committed_batches {
+                let b: std.bytes.Bytes = make_test_batch(0i64, 1_700_000_000_000i64 + bi.to_i64(), 4u64, "k-")
+                let bs: [u8] = b.slice_mut(0u64, b.len())
+                let (assigned, cnt) = p.append_batches(mut bs)?
+                assert assigned == (bi * 4u64).to_i64() && cnt == 4u64
+            }
+            // Write one MORE batch WITHOUT fsync (uncommitted) + append a torn half-batch directly
+            p.fsync_mode = FsyncMode.None
+            let extra: std.bytes.Bytes = make_test_batch(0i64, 1_700_000_009_000i64, 4u64, "u-")
+            let es: [u8] = extra.slice_mut(0u64, extra.len())
+            let _ = p.append_batches(mut es)?
+            let torn_bytes: [u8; 19] = [0u8, 0, 0, 0, 0, 0, 0, 99, 0, 0, 0, 80, 0, 0, 0, 0, 2, 0xde, 0xad]
+            let tail_pos: u64 = p.metas[0u64].size
+            write_all_at(p.log_fds[0u64], tail_pos, torn_bytes)?
+        }
+
+        // Simulate sudden power loss with torn sectors & unfsynced writeback!
+        std.sim.Disk.crash(seed)
+
+        // Reopen under SimFs: all fsynced batches MUST survive, torn tail MUST truncate cleanly!
+        provide { std.sys.SimFs } {
+            let p2: PartitionLog = PartitionLog.open("t", 0i32, "/simlog", DEFAULT_MAX_SEGMENT_BYTES, 128u64, FsyncMode.Stable)?
+            defer PartitionLog.close(move p2)
+            assert p2.leo >= expected_leo
+            assert p2.hwm == p2.leo
+            let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = read_all_fd(p2.log_fds[0u64], mut raw)?
+            let scratch: Vec<u8> = []
+            let stats: ScanStats = ScanStats {}
+            let pos: u64 = 0u64
+            let empty_pfx: [u8] = b""
+            while pos < raw.len() {
+                pos = scan_one_batch(raw.view_of(), pos, empty_pfx, false, mut stats, mut scratch)?
+            }
+            assert stats.records == p2.leo.to_u64()
+            assert p2.metas[0u64].size == raw.len()
+        }
+    }
+}
+
+test "SimDisk power-loss sweep: every fsynced batch survives crash and torn tails cleanly truncate" {
+    for seed in 0u64..32u64 {
+        simdisk_crash_round(seed)?
+    }
+}
+
+test "SimFsFaults EIO / ENOSPC / short_write_at: failed append rolls back cleanly without corrupting log" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let p: PartitionLog = PartitionLog.open("f", 0i32, "/faultlog", DEFAULT_MAX_SEGMENT_BYTES, 64u64, FsyncMode.Stable)?
+            defer PartitionLog.close(move p)
+            let b1: std.bytes.Bytes = make_test_batch(0i64, 1_700_000_000_000i64, 3u64, "ok-")
+            let s1: [u8] = b1.slice_mut(0u64, b1.len())
+            let (off1, _) = p.append_batches(mut s1)?
+            assert off1 == 0i64 && p.leo == 3i64
+            let good_size: u64 = p.metas[0u64].size
+
+            // Inject tight disk-space limit (ENOSPC) so next append fails mid-write!
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: good_size + 10u64, short_write_at: 1u64 })
+            let b2: std.bytes.Bytes = make_test_batch(0i64, 1_700_000_001_000i64, 5u64, "fail-")
+            let s2: [u8] = b2.slice_mut(0u64, b2.len())
+            let fail_res = try p.append_batches(mut s2)
+            assert fail_res is .Err(_)
+            // LEO and file size MUST stay strictly unchanged after rolled-back ENOSPC!
+            assert p.leo == 3i64
+            assert p.metas[0u64].size == good_size
+
+            // Clear faults and verify subsequent append succeeds cleanly at offset 3!
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            let b3: std.bytes.Bytes = make_test_batch(0i64, 1_700_000_002_000i64, 2u64, "rec-")
+            let s3: [u8] = b3.slice_mut(0u64, b3.len())
+            let (off3, _) = p.append_batches(mut s3)?
+            assert off3 == 3i64 && p.leo == 5i64
+        }
+    }
+}
+
+// ============================================================================
+// Blood-Native Reliability Proof #2: pkg/verify Exhaustive Model Check
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct LogModelState {
+    log_start: u32,
+    durable_leo: u32,
+    live_leo: u32,
+    hwm: u32,
+    torn_tail: bool,
+    crashed: bool,
+    index_max_off: u32,
+    has_index: bool,
+}
+
+@derive(Copy, Eq)
+priv enum LogModelAction {
+    Append { recs: u32 },
+    Fsync,
+    CrashWithTear,
+    CrashClean,
+    Recover,
+    CompactAdvance,
+}
+
+@derive(Copy)
+priv struct KafkaLogModel {
+    max_leo: u32,
+}
+
+impl verify.Named<LogModelAction> for KafkaLogModel {
+    fn action_name(_m: KafkaLogModel, a: LogModelAction) -> str {
+        match a {
+            .Append { .. } => "append"
+            .Fsync => "fsync"
+            .CrashWithTear => "crash_tear"
+            .CrashClean => "crash_clean"
+            .Recover => "recover"
+            .CompactAdvance => "compact"
+        }
+    }
+}
+
+impl verify.Model<LogModelState, LogModelAction> for KafkaLogModel {
+    fn init(_m: KafkaLogModel, mut out: Vec<LogModelState>) {
+        out.push(LogModelState {
+            log_start: 0u32,
+            durable_leo: 0u32,
+            live_leo: 0u32,
+            hwm: 0u32,
+            torn_tail: false,
+            crashed: false,
+            index_max_off: 0u32,
+            has_index: false,
+        })
+    }
+
+    fn actions(m: KafkaLogModel, s: LogModelState, mut out: Vec<LogModelAction>) {
+        if s.crashed {
+            out.push(LogModelAction.Recover)
+            return
+        }
+        if s.live_leo + 1u32 <= m.max_leo { out.push(LogModelAction.Append { recs: 1u32 }) }
+        if s.live_leo + 2u32 <= m.max_leo { out.push(LogModelAction.Append { recs: 2u32 }) }
+        if s.durable_leo < s.live_leo { out.push(LogModelAction.Fsync) }
+        out.push(LogModelAction.CrashWithTear)
+        out.push(LogModelAction.CrashClean)
+        if s.log_start < s.durable_leo { out.push(LogModelAction.CompactAdvance) }
+    }
+
+    fn step(m: KafkaLogModel, s: LogModelState, a: LogModelAction) -> Option<LogModelState> {
+        match a {
+            .Append { recs } => {
+                if s.crashed || s.live_leo + recs > m.max_leo { return .None }
+                let new_leo: u32 = s.live_leo + recs
+                .Some(LogModelState {
+                    log_start: s.log_start,
+                    durable_leo: s.durable_leo,
+                    live_leo: new_leo,
+                    hwm: new_leo,
+                    torn_tail: false,
+                    crashed: false,
+                    index_max_off: s.live_leo,
+                    has_index: true,
+                })
+            }
+            .Fsync => {
+                if s.crashed { return .None }
+                .Some(LogModelState {
+                    log_start: s.log_start,
+                    durable_leo: s.live_leo,
+                    live_leo: s.live_leo,
+                    hwm: s.hwm,
+                    torn_tail: false,
+                    crashed: false,
+                    index_max_off: s.index_max_off,
+                    has_index: s.has_index,
+                })
+            }
+            .CrashWithTear => {
+                if s.crashed { return .None }
+                // Unsynced tail lost + torn partial batch left on disk; all durable_leo offsets survive.
+                let torn: bool = s.live_leo > s.durable_leo
+                .Some(LogModelState {
+                    log_start: s.log_start,
+                    durable_leo: s.durable_leo,
+                    live_leo: s.durable_leo,
+                    hwm: s.durable_leo,
+                    torn_tail: torn,
+                    crashed: true,
+                    index_max_off: if s.durable_leo > 0u32 && s.index_max_off >= s.durable_leo { s.durable_leo - 1u32 } else { s.index_max_off },
+                    has_index: s.durable_leo > 0u32 && s.has_index,
+                })
+            }
+            .CrashClean => {
+                if s.crashed { return .None }
+                .Some(LogModelState {
+                    log_start: s.log_start,
+                    durable_leo: s.durable_leo,
+                    live_leo: s.durable_leo,
+                    hwm: s.durable_leo,
+                    torn_tail: false,
+                    crashed: true,
+                    index_max_off: if s.durable_leo > 0u32 && s.index_max_off >= s.durable_leo { s.durable_leo - 1u32 } else { s.index_max_off },
+                    has_index: s.durable_leo > 0u32 && s.has_index,
+                })
+            }
+            .Recover => {
+                if !s.crashed { return .None }
+                // Recovery scans CRC-32C, truncates torn_tail, rebuilds index in [log_start, durable_leo).
+                let has_idx: bool = s.durable_leo > s.log_start
+                let idx_max: u32 = if has_idx { s.durable_leo - 1u32 } else { s.log_start }
+                .Some(LogModelState {
+                    log_start: s.log_start,
+                    durable_leo: s.durable_leo,
+                    live_leo: s.durable_leo,
+                    hwm: s.durable_leo,
+                    torn_tail: false,
+                    crashed: false,
+                    index_max_off: idx_max,
+                    has_index: has_idx,
+                })
+            }
+            .CompactAdvance => {
+                if s.crashed || s.log_start >= s.durable_leo { return .None }
+                let new_start: u32 = s.log_start + 1u32
+                let has_idx: bool = s.live_leo > new_start
+                let idx_max: u32 = if has_idx {
+                    if s.index_max_off < new_start { new_start } else { s.index_max_off }
+                } else {
+                    new_start
+                }
+                .Some(LogModelState {
+                    log_start: new_start,
+                    durable_leo: s.durable_leo,
+                    live_leo: s.live_leo,
+                    hwm: s.hwm,
+                    torn_tail: false,
+                    crashed: false,
+                    index_max_off: idx_max,
+                    has_index: has_idx,
+                })
+            }
+        }
+    }
+
+    fn check(_m: KafkaLogModel, s: LogModelState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: log_start <= durable_leo <= live_leo
+        if s.log_start > s.durable_leo || s.durable_leo > s.live_leo {
+            broken.push(verify.FailureId.invariant("check", .Custom("offset_order")))
+        }
+        // Invariant 2: hwm <= live_leo and hwm >= durable_leo
+        if s.hwm > s.live_leo || s.hwm < s.durable_leo {
+            broken.push(verify.FailureId.invariant("check", .Custom("hwm_bounds")))
+        }
+        // Invariant 3: Live (non-crashed) log NEVER exposes a torn tail
+        if !s.crashed && s.torn_tail {
+            broken.push(verify.FailureId.invariant("check", .Custom("live_torn_tail")))
+        }
+        // Invariant 4: Every live index entry points strictly inside [log_start, live_leo)
+        if !s.crashed && s.has_index && (s.index_max_off < s.log_start || s.index_max_off >= s.live_leo) {
+            broken.push(verify.FailureId.invariant("check", .Custom("index_oob")))
+        }
+    }
+}
+
+test "pkg/verify exhaustive model check proves Kafka offset, HWM, crash-truncation, and index invariants" {
+    let sp = verify.spec<KafkaLogModel, LogModelState, LogModelAction>(KafkaLogModel { max_leo: 8u32 })
+    let space = sp.explore(verify.ExploreOptions { name: "kafka_partition_log", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() > 100u64
+}

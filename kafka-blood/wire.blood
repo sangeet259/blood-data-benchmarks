@@ -1,0 +1,1401 @@
+/// Apache Kafka 4.x Binary Wire Protocol Codec & Request Dispatcher.
+///
+/// Supports 14 API keys with full legacy + flexible (KIP-482) encoding:
+///   0  Produce (v3..v9)            10 FindCoordinator (v0..v4)
+///   1  Fetch (v4..v12, sendfile!)  11 JoinGroup (v0..v9, KIP-394)
+///   2  ListOffsets (v1..v7)        12 Heartbeat (v0..v4)
+///   3  Metadata (v0..v12)          13 LeaveGroup (v0..v5)
+///   8  OffsetCommit (v2..v8)       14 SyncGroup (v0..v5)
+///   9  OffsetFetch (v1..v8)        18 ApiVersions (v0..v4, always RespHdr v0)
+///   19 CreateTopics (v2..v7)       22 InitProducerId (v0..v4)
+namespace kafka_blood
+
+pub const ERR_NONE: i16 = 0i16
+pub const ERR_UNKNOWN_TOPIC_OR_PARTITION: i16 = 3i16
+pub const ERR_CORRUPT_MESSAGE: i16 = 2i16
+pub const ERR_UNSUPPORTED_VERSION: i16 = 35i16
+pub const ERR_TOPIC_ALREADY_EXISTS: i16 = 36i16
+pub const ERR_INVALID_PARTITIONS: i16 = 37i16
+pub const ERR_MEMBER_ID_REQUIRED: i16 = 79i16
+
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    Truncated,
+    Malformed,
+}
+
+/// Zero-copy sendfile plan returned for 1-topic, 1-partition non-empty Fetch responses.
+@derive(Copy, Eq)
+pub struct SendfilePlan {
+    pub active: bool = false,
+    pub part_slot: u64 = 0u64,
+    pub seg_idx: u64 = 0u64,
+    pub file_off: u64 = 0u64,
+    pub file_len: u64 = 0u64,
+    pub suffix_zeros: u64 = 0u64,
+}
+
+/// Outcome of handling one framed Kafka request.
+@derive(Copy, Eq)
+pub struct DispatchOutcome {
+    pub send_response: bool = true,
+    pub sendfile: SendfilePlan = SendfilePlan {},
+}
+
+pub struct TopicMeta {
+    pub name: str,
+    pub uuid: [u8; 16],
+    pub part_slots: Vec<u64>,
+}
+
+pub struct GroupMemberState {
+    pub member_id: str,
+    pub assignment: Vec<u8>,
+}
+
+pub linear struct BrokerState {
+    pub data_dir: str,
+    pub adv_host: str,
+    pub adv_port: i32,
+    pub default_partitions: i32,
+    pub max_segment_bytes: u64,
+    pub index_interval: u64,
+    pub fsync_mode: FsyncMode,
+    pub next_producer_id: i64,
+    pub next_member_seq: u64,
+    pub topics: Vec<TopicMeta>,
+    pub topic_idx: Map<str, u64>,
+    pub partitions: Vec<PartitionLog>,
+    pub committed_offsets: Map<str, i64>,
+    pub group_generations: Map<str, i32>,
+    pub group_assignments: Map<str, Vec<u8>>,
+    pub total_produce_reqs: u64,
+    pub total_fetch_reqs: u64,
+    pub total_records_appended: u64,
+}
+
+/// Deterministic non-zero 16-byte topic UUID derived from topic name.
+@overflow(wrap)
+pub fn topic_uuid_from_name(name: str) -> [u8; 16] {
+    let b: [u8] = name
+    let h0: u64 = std.hash.wyhash(b, 0x1234_5678_9abc_def0u64)
+    let h1: u64 = std.hash.wyhash(b, 0xfedc_ba98_7654_3210u64)
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[i] = ((h0 >> ((7u64 - i) * 8u64)) & 0xffu64).to_u8()
+        out[8u64 + i] = ((h1 >> ((7u64 - i) * 8u64)) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    // Set UUID v4 variant/version bits so it is never all-zeros.
+    out[6u64] = (out[6u64] & 0x0fu8) | 0x40u8
+    out[8u64] = (out[8u64] & 0x3fu8) | 0x80u8
+    out
+}
+
+pub fn BrokerState.new(
+    data_dir: str,
+    adv_host: str,
+    adv_port: i32,
+    default_partitions: i32,
+    max_segment_bytes: u64,
+    index_interval: u64,
+    fsync_mode: FsyncMode,
+) -> BrokerState needs { std.sys.Fs } fails { SegmentError } {
+    std.sys.Fs.make_dir_all(data_dir) catch { std.sys.IoError { .. } => fail SegmentError.Io }
+    BrokerState {
+        data_dir: data_dir.clone(),
+        adv_host: adv_host.clone(),
+        adv_port,
+        default_partitions: if default_partitions < 1i32 { 1i32 } else { default_partitions },
+        max_segment_bytes,
+        index_interval,
+        fsync_mode,
+        next_producer_id: 1i64,
+        next_member_seq: 1u64,
+        topics: [],
+        topic_idx: Map.new<str, u64>(),
+        partitions: Vec.new_linear<PartitionLog>(),
+        committed_offsets: Map.new<str, i64>(),
+        group_generations: Map.new<str, i32>(),
+        group_assignments: Map.new<str, Vec<u8>>(),
+        total_produce_reqs: 0u64,
+        total_fetch_reqs: 0u64,
+        total_records_appended: 0u64,
+    }
+}
+
+pub fn BrokerState.close(move b: BrokerState) needs { std.sys.Fs } {
+    let BrokerState { partitions, .. } = move b
+    Vec.drain_with(move partitions) { move p => PartitionLog.close(move p) }
+}
+
+/// Ensures topic exists (creating `num_parts` partitions on disk if missing). Returns topic index.
+pub fn BrokerState.ensure_topic(
+    mut b: BrokerState,
+    name: str,
+    num_parts: i32,
+) -> u64 needs { std.sys.Fs } fails { SegmentError } {
+    if b.topic_idx.lookup(name) is .Some(idx_v) {
+        return idx_v
+    }
+    let np: i32 = if num_parts < 1i32 { b.default_partitions } else { num_parts }
+    let part_slots: Vec<u64> = Vec.with_capacity(np.to_u64())
+    for pid in 0i32..np {
+        let pdir: str = "${b.data_dir}/${name}-${pid}"
+        let plog: PartitionLog = PartitionLog.open(
+            name,
+            pid,
+            pdir,
+            b.max_segment_bytes,
+            b.index_interval,
+            b.fsync_mode,
+        )?
+        let slot: u64 = b.partitions.len_linear()
+        b.partitions.push_linear(move plog)
+        part_slots.push(slot)
+    }
+    let tidx: u64 = b.topics.len()
+    b.topics.push(TopicMeta {
+        name: name.clone(),
+        uuid: topic_uuid_from_name(name),
+        part_slots,
+    })
+    b.topic_idx.insert(name.clone(), tidx)
+    tidx
+}
+
+priv fn BrokerState.find_partition_slot(b: BrokerState, topic: str, part: i32) -> Option<u64> {
+    if part < 0i32 { return .None }
+    let .Some(tidx) = b.topic_idx.lookup(topic) else { return .None }
+    let slots = b.topics[tidx].part_slots.view_of()
+    let pu: u64 = part.to_u64()
+    if pu >= slots.len() { return .None }
+    .Some(slots[pu])
+}
+
+// ============================================================================
+// Flexible-version table & wire cursor primitives
+// ============================================================================
+
+@inline
+pub fn is_flexible_version(api_key: i16, ver: i16) -> bool {
+    if api_key == 0i16 { ver >= 9i16 }
+    else if api_key == 1i16 { ver >= 12i16 }
+    else if api_key == 2i16 { ver >= 6i16 }
+    else if api_key == 3i16 { ver >= 9i16 }
+    else if api_key == 8i16 { ver >= 8i16 }
+    else if api_key == 9i16 { ver >= 6i16 }
+    else if api_key == 10i16 { ver >= 3i16 }
+    else if api_key == 11i16 { ver >= 6i16 }
+    else if api_key == 12i16 { ver >= 4i16 }
+    else if api_key == 13i16 { ver >= 4i16 }
+    else if api_key == 14i16 { ver >= 4i16 }
+    else if api_key == 18i16 { ver >= 3i16 }
+    else if api_key == 19i16 { ver >= 5i16 }
+    else if api_key == 22i16 { ver >= 2i16 }
+    else { false }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn w_u8(d: [u8], mut pos: u64) -> u8 fails { WireError } {
+    if pos >= d.len() { fail WireError.Truncated }
+    let v: u8 = d[pos]
+    pos += 1u64
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn w_i16(d: [u8], mut pos: u64) -> i16 fails { WireError } {
+    if pos > d.len() || d.len() - pos < 2u64 { fail WireError.Truncated }
+    let v: i16 = read_i16_be(d, pos)
+    pos += 2u64
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn w_i32(d: [u8], mut pos: u64) -> i32 fails { WireError } {
+    if pos > d.len() || d.len() - pos < 4u64 { fail WireError.Truncated }
+    let v: i32 = read_i32_be(d, pos)
+    pos += 4u64
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn w_i64(d: [u8], mut pos: u64) -> i64 fails { WireError } {
+    if pos > d.len() || d.len() - pos < 8u64 { fail WireError.Truncated }
+    let v: i64 = read_i64_be(d, pos)
+    pos += 8u64
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn w_uvarint(d: [u8], mut pos: u64) -> u32 fails { WireError } {
+    read_uvarint32(d, mut pos, d.len()) catch { _ => fail WireError.Malformed }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn w_skip(d: [u8], mut pos: u64, n: u64) fails { WireError } {
+    if pos > d.len() || n > d.len() - pos { fail WireError.Truncated }
+    pos += n
+}
+
+@inline
+@overflow(wrap)
+priv fn w_skip_tags(d: [u8], mut pos: u64) fails { WireError } {
+    let count: u32 = w_uvarint(d, mut pos)?
+    let i: u32 = 0u32
+    while i < count {
+        let _tag: u32 = w_uvarint(d, mut pos)?
+        let sz: u32 = w_uvarint(d, mut pos)?
+        w_skip(d, mut pos, sz.to_u64())?
+        i += 1u32
+    }
+}
+
+@inline
+priv fn w_legacy_null_str(d: [u8], mut pos: u64) -> Option<str> fails { WireError } {
+    let n: i16 = w_i16(d, mut pos)?
+    if n < 0i16 { return .None }
+    let nu: u64 = n.to_u64()
+    if pos > d.len() || nu > d.len() - pos { fail WireError.Truncated }
+    let s: str = std.text.from_utf8_slice(d[pos..pos + nu]) catch { _ => fail WireError.Malformed }
+    pos += nu
+    .Some(s)
+}
+
+@inline
+priv fn w_str(d: [u8], mut pos: u64, flex: bool) -> str fails { WireError } {
+    let nu: u64 = if flex {
+        let raw: u32 = w_uvarint(d, mut pos)?
+        if raw == 0u32 { fail WireError.Malformed }
+        (raw - 1u32).to_u64()
+    } else {
+        let n: i16 = w_i16(d, mut pos)?
+        if n < 0i16 { fail WireError.Malformed }
+        n.to_u64()
+    }
+    if pos > d.len() || nu > d.len() - pos { fail WireError.Truncated }
+    let s: str = std.text.from_utf8_slice(d[pos..pos + nu]) catch { _ => fail WireError.Malformed }
+    pos += nu
+    s
+}
+
+@inline
+priv fn w_null_str(d: [u8], mut pos: u64, flex: bool) -> Option<str> fails { WireError } {
+    if flex {
+        let raw: u32 = w_uvarint(d, mut pos)?
+        if raw == 0u32 { return .None }
+        let nu: u64 = (raw - 1u32).to_u64()
+        if pos > d.len() || nu > d.len() - pos { fail WireError.Truncated }
+        let s: str = std.text.from_utf8_slice(d[pos..pos + nu]) catch { _ => fail WireError.Malformed }
+        pos += nu
+        .Some(s)
+    } else {
+        w_legacy_null_str(d, mut pos)?
+    }
+}
+
+/// Returns `(is_present, offset, len)` for a bytes/records field without copying.
+@inline
+priv fn w_bytes_span(d: [u8], mut pos: u64, flex: bool) -> (bool, u64, u64) fails { WireError } {
+    if flex {
+        let raw: u32 = w_uvarint(d, mut pos)?
+        if raw == 0u32 { return (false, pos, 0u64) }
+        let nu: u64 = (raw - 1u32).to_u64()
+        if pos > d.len() || nu > d.len() - pos { fail WireError.Truncated }
+        let off: u64 = pos
+        pos += nu
+        (true, off, nu)
+    } else {
+        let n: i32 = w_i32(d, mut pos)?
+        if n < 0i32 { return (false, pos, 0u64) }
+        let nu: u64 = n.to_u64()
+        if pos > d.len() || nu > d.len() - pos { fail WireError.Truncated }
+        let off: u64 = pos
+        pos += nu
+        (true, off, nu)
+    }
+}
+
+/// Returns `(is_null, count)` for an array length prefix.
+@inline
+priv fn w_array_len(d: [u8], mut pos: u64, flex: bool) -> (bool, u64) fails { WireError } {
+    if flex {
+        let raw: u32 = w_uvarint(d, mut pos)?
+        if raw == 0u32 { (true, 0u64) } else { (false, (raw - 1u32).to_u64()) }
+    } else {
+        let n: i32 = w_i32(d, mut pos)?
+        if n < 0i32 { (true, 0u64) } else { (false, n.to_u64()) }
+    }
+}
+
+// ============================================================================
+// Wire response writer helpers
+// ============================================================================
+
+@inline
+priv fn out_i16(mut out: std.bytes.Bytes, v: i16) { out.push_u16_be(v.to_u16()) }
+
+@inline
+priv fn out_i32(mut out: std.bytes.Bytes, v: i32) { out.push_u32_be(v.to_u32()) }
+
+@inline
+priv fn out_i64(mut out: std.bytes.Bytes, v: i64) { out.push_u64_be(v.to_u64()) }
+
+@inline
+priv fn out_str(mut out: std.bytes.Bytes, s: str, flex: bool) {
+    let b: [u8] = s
+    if flex {
+        write_uvarint32(mut out, (b.len() + 1u64).to_u32())
+    } else {
+        out.push_u16_be(b.len().to_u16())
+    }
+    if b.len() > 0u64 { out.push_bytes(b) }
+}
+
+@inline
+priv fn out_null_str(mut out: std.bytes.Bytes, opt: Option<str>, flex: bool) {
+    match opt {
+        .Some(s) => out_str(mut out, s, flex)
+        .None => {
+            if flex { out.push_byte(0u8) } else { out_i16(mut out, -1i16) }
+        }
+    }
+}
+
+@inline
+priv fn out_bytes(mut out: std.bytes.Bytes, b: [u8], flex: bool) {
+    if flex {
+        write_uvarint32(mut out, (b.len() + 1u64).to_u32())
+    } else {
+        out_i32(mut out, b.len().to_i32())
+    }
+    if b.len() > 0u64 { out.push_bytes(b) }
+}
+
+@inline
+priv fn out_array_len(mut out: std.bytes.Bytes, count: u64, flex: bool) {
+    if flex {
+        write_uvarint32(mut out, (count + 1u64).to_u32())
+    } else {
+        out_i32(mut out, count.to_i32())
+    }
+}
+
+@inline
+priv fn out_tag(mut out: std.bytes.Bytes, flex: bool) {
+    if flex { out.push_byte(0u8) }
+}
+
+@inline
+priv fn begin_frame(mut out: std.bytes.Bytes, corr_id: i32, header_flex: bool) -> u64 {
+    let start: u64 = out.len()
+    out_i32(mut out, 0i32) // 4-byte frame length placeholder
+    out_i32(mut out, corr_id)
+    if header_flex { out.push_byte(0u8) }
+    start
+}
+
+@inline
+priv fn end_frame(mut out: std.bytes.Bytes, frame_start: u64, extra_bytes: u64) {
+    let payload_len: u64 = (out.len() - frame_start - 4u64) + extra_bytes
+    out.put_u32_be(frame_start, payload_len.to_u32())
+}
+
+// ============================================================================
+// API Handlers
+// ============================================================================
+
+priv fn handle_api_versions(ver: i16, corr_id: i32, mut out: std.bytes.Bytes) {
+    // ApiVersionsResponse ALWAYS uses Response Header v0 (no header tag buffer!).
+    let fstart: u64 = begin_frame(mut out, corr_id, false)
+    let unsupported: bool = ver < 0i16 || ver > 4i16
+    let eff_ver: i16 = if unsupported { 0i16 } else { ver }
+    let flex: bool = eff_ver >= 3i16
+    out_i16(mut out, if unsupported { ERR_UNSUPPORTED_VERSION } else { ERR_NONE })
+
+    // 14 advertised APIs: (api_key, min_ver, max_ver)
+    let keys: [i16; 14] = [0i16, 1i16, 2i16, 3i16, 8i16, 9i16, 10i16, 11i16, 12i16, 13i16, 14i16, 18i16, 19i16, 22i16]
+    let mins: [i16; 14] = [0i16, 4i16, 1i16, 0i16, 2i16, 1i16,  0i16,  0i16,  0i16,  0i16,  0i16,  0i16,  2i16,  0i16]
+    let maxs: [i16; 14] = [9i16, 12i16, 7i16, 12i16, 8i16, 8i16, 4i16,  9i16,  4i16,  5i16,  5i16,  4i16,  7i16,  4i16]
+    out_array_len(mut out, 14u64, flex)
+    for i in 0u64..14u64 {
+        out_i16(mut out, keys[i])
+        out_i16(mut out, mins[i])
+        out_i16(mut out, maxs[i])
+        out_tag(mut out, flex)
+    }
+    if eff_ver >= 1i16 { out_i32(mut out, 0i32) } // throttle_time_ms
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+priv fn handle_metadata(
+    mut b: BrokerState,
+    ver: i16,
+    corr_id: i32,
+    req: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { WireError } {
+    let flex: bool = ver >= 9i16
+    let (is_null, n_topics) = w_array_len(req, mut pos, flex)?
+    let req_topics: Vec<str> = []
+    if !is_null {
+        for _ in 0u64..n_topics {
+            if ver >= 10i16 { w_skip(req, mut pos, 16u64)? } // topic_id
+            let name_opt: Option<str> = if ver >= 10i16 {
+                w_null_str(req, mut pos, flex)?
+            } else {
+                .Some(w_str(req, mut pos, flex)?)
+            }
+            if flex { w_skip_tags(req, mut pos)? }
+            if name_opt is .Some(tname) { req_topics.push(tname) }
+        }
+    }
+    let allow_auto: bool = if ver >= 4i16 { w_u8(req, mut pos)? != 0u8 } else { true }
+
+    // Build response topic list.
+    let resp_indices: Vec<u64> = []
+    let missing_names: Vec<str> = []
+    if is_null || (n_topics == 0u64 && ver >= 1i16) {
+        for i in 0u64..b.topics.len() { resp_indices.push(i) }
+    } else {
+        for i in 0u64..req_topics.len() {
+            let tname: str = req_topics[i]
+            if b.topic_idx.lookup(tname) is .Some(tidx) {
+                resp_indices.push(tidx)
+            } else if allow_auto {
+                let created = try b.ensure_topic(tname, b.default_partitions)
+                match created {
+                    .Ok(tidx) => resp_indices.push(tidx)
+                    .Err(_) => missing_names.push(tname.clone())
+                }
+            } else {
+                missing_names.push(tname.clone())
+            }
+        }
+    }
+
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    if ver >= 3i16 { out_i32(mut out, 0i32) } // throttle_time_ms
+
+    // Brokers array (single node 1)
+    out_array_len(mut out, 1u64, flex)
+    out_i32(mut out, 1i32)
+    out_str(mut out, b.adv_host, flex)
+    out_i32(mut out, b.adv_port)
+    if ver >= 1i16 { out_null_str(mut out, .None, flex) } // rack
+    out_tag(mut out, flex)
+
+    if ver >= 2i16 { out_null_str(mut out, .Some("blood-kafka-cluster-1"), flex) } // cluster_id
+    if ver >= 1i16 { out_i32(mut out, 1i32) } // controller_id
+
+    let total_topics: u64 = resp_indices.len() + missing_names.len()
+    out_array_len(mut out, total_topics, flex)
+
+    for i in 0u64..resp_indices.len() {
+        let tm = b.topics[resp_indices[i]]
+        out_i16(mut out, ERR_NONE)
+        out_str(mut out, tm.name, flex)
+        if ver >= 10i16 { out.push_bytes(tm.uuid) }
+        if ver >= 1i16 { out.push_byte(0u8) } // is_internal = false
+        let np: u64 = tm.part_slots.len()
+        out_array_len(mut out, np, flex)
+        for pi in 0u64..np {
+            out_i16(mut out, ERR_NONE)
+            out_i32(mut out, pi.to_i32())
+            out_i32(mut out, 1i32) // leader_id
+            if ver >= 7i16 { out_i32(mut out, 0i32) } // leader_epoch
+            out_array_len(mut out, 1u64, flex); out_i32(mut out, 1i32) // replicas
+            out_array_len(mut out, 1u64, flex); out_i32(mut out, 1i32) // isr
+            if ver >= 5i16 { out_array_len(mut out, 0u64, flex) } // offline_replicas
+            out_tag(mut out, flex)
+        }
+        if ver >= 8i16 { out_i32(mut out, -2147483648i32) } // topic_authorized_operations
+        out_tag(mut out, flex)
+    }
+
+    for i in 0u64..missing_names.len() {
+        let mname: str = missing_names[i]
+        out_i16(mut out, ERR_UNKNOWN_TOPIC_OR_PARTITION)
+        out_str(mut out, mname, flex)
+        if ver >= 10i16 { let z: [u8; 16] = [0u8; 16]; out.push_bytes(z) }
+        if ver >= 1i16 { out.push_byte(0u8) }
+        out_array_len(mut out, 0u64, flex)
+        if ver >= 8i16 { out_i32(mut out, -2147483648i32) }
+        out_tag(mut out, flex)
+    }
+
+    if ver >= 8i16 && ver <= 10i16 { out_i32(mut out, -2147483648i32) } // cluster_authorized_operations
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+priv fn handle_create_topics(
+    mut b: BrokerState,
+    ver: i16,
+    corr_id: i32,
+    req: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { WireError } {
+    let flex: bool = ver >= 5i16
+    let (_is_null, n_topics) = w_array_len(req, mut pos, flex)?
+    let names: Vec<str> = []
+    let nparts: Vec<i32> = []
+    for _ in 0u64..n_topics {
+        let tname: str = w_str(req, mut pos, flex)?
+        let np: i32 = w_i32(req, mut pos)?
+        let _rf: i16 = w_i16(req, mut pos)?
+        // Skip assignments
+        let (_anull, acnt) = w_array_len(req, mut pos, flex)?
+        for _ in 0u64..acnt {
+            let _pi: i32 = w_i32(req, mut pos)?
+            let (_bnull, bcnt) = w_array_len(req, mut pos, flex)?
+            w_skip(req, mut pos, bcnt * 4u64)?
+            if flex { w_skip_tags(req, mut pos)? }
+        }
+        // Skip configs
+        let (_cnull, ccnt) = w_array_len(req, mut pos, flex)?
+        for _ in 0u64..ccnt {
+            let _k: str = w_str(req, mut pos, flex)?
+            let _v = w_null_str(req, mut pos, flex)?
+            if flex { w_skip_tags(req, mut pos)? }
+        }
+        if flex { w_skip_tags(req, mut pos)? }
+        names.push(tname)
+        nparts.push(if np <= 0i32 { b.default_partitions } else { np })
+    }
+
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    out_i32(mut out, 0i32) // throttle_time_ms
+    out_array_len(mut out, names.len(), flex)
+    for i in 0u64..names.len() {
+        let tname: str = names[i]
+        let np: i32 = nparts[i]
+        let err: i16 = if b.topic_idx.contains(tname) {
+            ERR_TOPIC_ALREADY_EXISTS
+        } else {
+            match (try b.ensure_topic(tname, np)) {
+                .Ok(_) => ERR_NONE
+                .Err(_) => ERR_INVALID_PARTITIONS
+            }
+        }
+        out_str(mut out, tname, flex)
+        if ver >= 7i16 { out.push_bytes(topic_uuid_from_name(tname)) }
+        out_i16(mut out, err)
+        out_null_str(mut out, .None, flex) // error_message
+        if ver >= 5i16 {
+            out_i32(mut out, np)
+            out_i16(mut out, 1i16) // replication_factor
+            out_array_len(mut out, 0u64, flex) // configs
+        }
+        out_tag(mut out, flex)
+    }
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+priv fn handle_init_producer_id(
+    mut b: BrokerState,
+    ver: i16,
+    corr_id: i32,
+    req: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let flex: bool = ver >= 2i16
+    let _txn = w_null_str(req, mut pos, flex)?
+    let _timeout = w_i32(req, mut pos)?
+    if ver >= 3i16 {
+        let _pid = w_i64(req, mut pos)?
+        let _epoch = w_i16(req, mut pos)?
+    }
+    let pid: i64 = b.next_producer_id
+    b.next_producer_id += 1i64
+
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    out_i32(mut out, 0i32) // throttle_time_ms
+    out_i16(mut out, ERR_NONE)
+    out_i64(mut out, pid)
+    out_i16(mut out, 0i16) // producer_epoch
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+priv fn handle_list_offsets(
+    b: BrokerState,
+    ver: i16,
+    corr_id: i32,
+    req: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let flex: bool = ver >= 6i16
+    let _replica = w_i32(req, mut pos)?
+    if ver >= 2i16 { let _iso = w_u8(req, mut pos)? }
+    let (_tnull, nt) = w_array_len(req, mut pos, flex)?
+
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    if ver >= 2i16 { out_i32(mut out, 0i32) } // throttle_time_ms
+    out_array_len(mut out, nt, flex)
+
+    for _ in 0u64..nt {
+        let tname: str = w_str(req, mut pos, flex)?
+        let (_pnull, np) = w_array_len(req, mut pos, flex)?
+        out_str(mut out, tname, flex)
+        out_array_len(mut out, np, flex)
+        for _ in 0u64..np {
+            let pid: i32 = w_i32(req, mut pos)?
+            if ver >= 4i16 { let _ep = w_i32(req, mut pos)? }
+            let ts: i64 = w_i64(req, mut pos)?
+            if flex { w_skip_tags(req, mut pos)? }
+
+            out_i32(mut out, pid)
+            match b.find_partition_slot(tname, pid) {
+                .Some(slot) => {
+                    let off: i64 = if ts == -2i64 || ts == -4i64 {
+                        b.partitions[slot].log_start_offset
+                    } else {
+                        b.partitions[slot].leo
+                    }
+                    out_i16(mut out, ERR_NONE)
+                    out_i64(mut out, -1i64) // timestamp
+                    out_i64(mut out, off)
+                    if ver >= 4i16 { out_i32(mut out, 0i32) } // leader_epoch
+                }
+                .None => {
+                    out_i16(mut out, ERR_UNKNOWN_TOPIC_OR_PARTITION)
+                    out_i64(mut out, -1i64)
+                    out_i64(mut out, -1i64)
+                    if ver >= 4i16 { out_i32(mut out, -1i32) }
+                }
+            }
+            out_tag(mut out, flex)
+        }
+        if flex { w_skip_tags(req, mut pos)? }
+        out_tag(mut out, flex)
+    }
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+@overflow(wrap)
+priv fn handle_produce(
+    mut b: BrokerState,
+    ver: i16,
+    corr_id: i32,
+    mut req_bytes: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { WireError } {
+    let flex: bool = ver >= 9i16
+    let _txn = w_null_str(req_bytes, mut pos, flex)?
+    let acks: i16 = w_i16(req_bytes, mut pos)?
+    let _timeout: i32 = w_i32(req_bytes, mut pos)?
+    let (_tnull, nt) = w_array_len(req_bytes, mut pos, flex)?
+
+    b.total_produce_reqs += 1u64
+    let send_resp: bool = acks != 0i16
+    let fstart: u64 = 0u64
+    if send_resp {
+        fstart = begin_frame(mut out, corr_id, flex)
+        out_array_len(mut out, nt, flex)
+    }
+
+    for _ in 0u64..nt {
+        let tname: str = w_str(req_bytes, mut pos, flex)?
+        let (_pnull, np) = w_array_len(req_bytes, mut pos, flex)?
+        if send_resp {
+            out_str(mut out, tname, flex)
+            out_array_len(mut out, np, flex)
+        }
+        for _ in 0u64..np {
+            let pid: i32 = w_i32(req_bytes, mut pos)?
+            let (has_recs, rec_off, rec_len) = w_bytes_span(req_bytes, mut pos, flex)?
+            if flex { w_skip_tags(req_bytes, mut pos)? }
+
+            let err_code: i16 = ERR_NONE
+            let base_offset: i64 = 0i64
+            let log_start: i64 = 0i64
+
+            // Auto-create topic if missing (single-node broker convenience).
+            let slot_opt: Option<u64> = match b.find_partition_slot(tname, pid) {
+                .Some(s) => .Some(s)
+                .None => {
+                    let want_parts: i32 = if pid + 1i32 > b.default_partitions { pid + 1i32 } else { b.default_partitions }
+                    let _ = try b.ensure_topic(tname, want_parts)
+                    b.find_partition_slot(tname, pid)
+                }
+            }
+
+            match slot_opt {
+                .Some(slot) => {
+                    log_start = b.partitions[slot].log_start_offset
+                    if has_recs && rec_len > 0u64 {
+                        // In-place validate + patch directly inside req_bytes (zero copy!).
+                        let app_res = try b.partitions[slot].append_batches(mut req_bytes[rec_off..rec_off + rec_len])
+                        match app_res {
+                            .Ok((assigned_base, rec_cnt)) => {
+                                base_offset = assigned_base
+                                b.total_records_appended += rec_cnt
+                            }
+                            .Err(_) => {
+                                err_code = ERR_CORRUPT_MESSAGE
+                                base_offset = -1i64
+                            }
+                        }
+                    } else {
+                        base_offset = b.partitions[slot].leo
+                    }
+                }
+                .None => {
+                    err_code = ERR_UNKNOWN_TOPIC_OR_PARTITION
+                    base_offset = -1i64
+                }
+            }
+
+            if send_resp {
+                out_i32(mut out, pid)
+                out_i16(mut out, err_code)
+                out_i64(mut out, base_offset)
+                out_i64(mut out, -1i64) // log_append_time_ms
+                if ver >= 5i16 { out_i64(mut out, log_start) }
+                if ver >= 8i16 {
+                    out_array_len(mut out, 0u64, flex) // record_errors
+                    out_null_str(mut out, .None, flex) // error_message
+                }
+                out_tag(mut out, flex)
+            }
+        }
+        if flex { w_skip_tags(req_bytes, mut pos)? }
+        if send_resp { out_tag(mut out, flex) }
+    }
+    if send_resp {
+        out_i32(mut out, 0i32) // throttle_time_ms
+        out_tag(mut out, flex)
+        end_frame(mut out, fstart, 0u64)
+    }
+    send_resp
+}
+
+@derive(Copy)
+priv struct FetchPartReq {
+    part_idx: i32,
+    fetch_offset: i64,
+    part_max_bytes: i32,
+}
+
+priv struct FetchTopicReq {
+    name: str,
+    parts: Vec<FetchPartReq>,
+}
+
+/// Handles `Fetch` (v4..v12). For a 1-topic, 1-partition non-empty fetch, emits ONLY the
+/// response prefix into `out` and returns `SendfilePlan { active: true, ... }` so the broker
+/// reactor streams the `.log` segment bytes directly via kernel `std.sys.Net.sendfile`!
+@overflow(wrap)
+priv fn handle_fetch(
+    mut b: BrokerState,
+    ver: i16,
+    corr_id: i32,
+    req: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) -> SendfilePlan needs { std.sys.Fs } fails { WireError } {
+    let flex: bool = ver >= 12i16
+    let _replica: i32 = w_i32(req, mut pos)?
+    let _max_wait: i32 = w_i32(req, mut pos)?
+    let _min_bytes: i32 = w_i32(req, mut pos)?
+    let max_bytes: i32 = w_i32(req, mut pos)?
+    let _iso: u8 = w_u8(req, mut pos)?
+    if ver >= 7i16 {
+        let _sess_id: i32 = w_i32(req, mut pos)?
+        let _sess_ep: i32 = w_i32(req, mut pos)?
+    }
+
+    let (_tnull, nt) = w_array_len(req, mut pos, flex)?
+    b.total_fetch_reqs += 1u64
+    let global_max: u64 = if max_bytes <= 0i32 { 1_048_576u64 } else { max_bytes.to_u64() }
+
+    // Zero-allocation fast path for 1 topic, 1 partition Fetch (99.9% of client Fetches!)
+    if nt == 1u64 {
+        let save_pos: u64 = pos
+        let tname: str = w_str(req, mut pos, flex)?
+        let (_pnull, np) = w_array_len(req, mut pos, flex)?
+        if np == 1u64 {
+            let pid: i32 = w_i32(req, mut pos)?
+            if ver >= 9i16 { let _cur_ep: i32 = w_i32(req, mut pos)? }
+            let foff: i64 = w_i64(req, mut pos)?
+            if ver >= 12i16 { let _lfe: i32 = w_i32(req, mut pos)? }
+            if ver >= 5i16 { let _lso: i64 = w_i64(req, mut pos)? }
+            let pmax: i32 = w_i32(req, mut pos)?
+            if flex { w_skip_tags(req, mut pos)? }
+            if b.find_partition_slot(tname, pid) is .Some(slot) {
+                let pmax_u: u64 = if pmax <= 0i32 { global_max } else {
+                    let pm: u64 = pmax.to_u64()
+                    if pm < global_max { pm } else { global_max }
+                }
+                let (seg_idx, file_off, file_len) = b.partitions[slot].lookup_fetch(foff, pmax_u)
+                let hwm: i64 = b.partitions[slot].hwm
+                let lso: i64 = b.partitions[slot].log_start_offset
+                let fstart: u64 = begin_frame(mut out, corr_id, flex)
+                out_i32(mut out, 0i32) // throttle_time_ms
+                if ver >= 7i16 {
+                    out_i16(mut out, ERR_NONE)
+                    out_i32(mut out, 0i32) // session_id
+                }
+                out_array_len(mut out, 1u64, flex) // responses
+                out_str(mut out, tname, flex)
+                out_array_len(mut out, 1u64, flex) // partitions
+                out_i32(mut out, pid)
+                out_i16(mut out, ERR_NONE)
+                out_i64(mut out, hwm)
+                out_i64(mut out, hwm) // last_stable_offset
+                if ver >= 5i16 { out_i64(mut out, lso) }
+                out_array_len(mut out, 0u64, flex) // aborted_transactions
+                if ver >= 11i16 { out_i32(mut out, -1i32) } // preferred_read_replica
+                if file_len > 0u64 {
+                    if flex {
+                        write_uvarint32(mut out, (file_len + 1u64).to_u32())
+                    } else {
+                        out_i32(mut out, file_len.to_i32())
+                    }
+                    let suffix_zeros: u64 = if flex { 3u64 } else { 0u64 }
+                    end_frame(mut out, fstart, file_len + suffix_zeros)
+                    return SendfilePlan {
+                        active: true,
+                        part_slot: slot,
+                        seg_idx,
+                        file_off,
+                        file_len,
+                        suffix_zeros,
+                    }
+                }
+                let empty_b: [u8] = b""
+                out_bytes(mut out, empty_b, flex)
+                out_tag(mut out, flex)
+                out_tag(mut out, flex)
+                out_tag(mut out, flex)
+                end_frame(mut out, fstart, 0u64)
+                return SendfilePlan {}
+            }
+        }
+        pos = save_pos
+    }
+
+    let topics: Vec<FetchTopicReq> = Vec.with_capacity(nt)
+    for _ in 0u64..nt {
+        let tname: str = w_str(req, mut pos, flex)?
+        let (_pnull, np) = w_array_len(req, mut pos, flex)?
+        let parts: Vec<FetchPartReq> = Vec.with_capacity(np)
+        for _ in 0u64..np {
+            let pid: i32 = w_i32(req, mut pos)?
+            if ver >= 9i16 { let _cur_ep: i32 = w_i32(req, mut pos)? }
+            let foff: i64 = w_i64(req, mut pos)?
+            if ver >= 12i16 { let _lfe: i32 = w_i32(req, mut pos)? }
+            if ver >= 5i16 { let _lso: i64 = w_i64(req, mut pos)? }
+            let pmax: i32 = w_i32(req, mut pos)?
+            if flex { w_skip_tags(req, mut pos)? }
+            parts.push(FetchPartReq { part_idx: pid, fetch_offset: foff, part_max_bytes: pmax })
+        }
+        if flex { w_skip_tags(req, mut pos)? }
+        topics.push(FetchTopicReq { name: tname, parts })
+    }
+
+    // General path (empty fetch, unknown topic, or multi-partition fetch)
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    out_i32(mut out, 0i32) // throttle_time_ms
+    if ver >= 7i16 {
+        out_i16(mut out, ERR_NONE)
+        out_i32(mut out, 0i32) // session_id
+    }
+    out_array_len(mut out, topics.len(), flex)
+    let rem_budget: u64 = global_max
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    for ti in 0u64..topics.len() {
+        let tname: str = topics[ti].name
+        let parts = topics[ti].parts.view_of()
+        out_str(mut out, tname, flex)
+        out_array_len(mut out, parts.len(), flex)
+        for pi in 0u64..parts.len() {
+            let pr: FetchPartReq = parts[pi]
+            out_i32(mut out, pr.part_idx)
+            match b.find_partition_slot(tname, pr.part_idx) {
+                .Some(slot) => {
+                    let hwm: i64 = b.partitions[slot].hwm
+                    let lso: i64 = b.partitions[slot].log_start_offset
+                    out_i16(mut out, ERR_NONE)
+                    out_i64(mut out, hwm)
+                    out_i64(mut out, hwm)
+                    if ver >= 5i16 { out_i64(mut out, lso) }
+                    out_array_len(mut out, 0u64, flex) // aborted_transactions
+                    if ver >= 11i16 { out_i32(mut out, -1i32) }
+                    let pmax_u: u64 = if pr.part_max_bytes <= 0i32 { rem_budget } else {
+                        let pm: u64 = pr.part_max_bytes.to_u64()
+                        if pm < rem_budget { pm } else { rem_budget }
+                    }
+                    let (seg_idx, file_off, file_len) = if pmax_u > 0u64 {
+                        b.partitions[slot].lookup_fetch(pr.fetch_offset, pmax_u)
+                    } else {
+                        (0u64, 0u64, 0u64)
+                    }
+                    if file_len > 0u64 {
+                        read_buf.clear()
+                        let got = std.sys.Fs.read_at(b.partitions[slot].log_fds[seg_idx], file_off, file_len, mut read_buf) catch {
+                            std.sys.IoError { .. } => 0u64
+                        }
+                        out_bytes(mut out, read_buf.view_of()[0u64..got], flex)
+                        if got >= rem_budget { rem_budget = 0u64 } else { rem_budget -= got }
+                    } else {
+                        let empty_b: [u8] = b""
+                        out_bytes(mut out, empty_b, flex)
+                    }
+                }
+                .None => {
+                    out_i16(mut out, ERR_UNKNOWN_TOPIC_OR_PARTITION)
+                    out_i64(mut out, -1i64)
+                    out_i64(mut out, -1i64)
+                    if ver >= 5i16 { out_i64(mut out, -1i64) }
+                    out_array_len(mut out, 0u64, flex)
+                    if ver >= 11i16 { out_i32(mut out, -1i32) }
+                    let empty_b: [u8] = b""
+                    out_bytes(mut out, empty_b, flex)
+                }
+            }
+            out_tag(mut out, flex)
+        }
+        out_tag(mut out, flex)
+    }
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+    SendfilePlan {}
+}
+
+// ============================================================================
+// Classic Consumer Group Coordinator Handlers (for kafka-consumer-perf-test.sh)
+// ============================================================================
+
+priv fn handle_find_coordinator(
+    b: BrokerState,
+    ver: i16,
+    corr_id: i32,
+    req: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let flex: bool = ver >= 3i16
+    let keys: Vec<str> = []
+    if ver <= 3i16 {
+        let k: str = w_str(req, mut pos, flex)?
+        keys.push(k)
+        if ver >= 1i16 { let _kt = w_u8(req, mut pos)? }
+    } else {
+        let _kt = w_u8(req, mut pos)?
+        let (_kn, cnt) = w_array_len(req, mut pos, flex)?
+        for _ in 0u64..cnt {
+            keys.push(w_str(req, mut pos, flex)?)
+        }
+    }
+
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    if ver >= 1i16 { out_i32(mut out, 0i32) } // throttle_time_ms
+    if ver <= 3i16 {
+        out_i16(mut out, ERR_NONE)
+        if ver >= 1i16 { out_null_str(mut out, .None, flex) }
+        out_i32(mut out, 1i32)
+        out_str(mut out, b.adv_host, flex)
+        out_i32(mut out, b.adv_port)
+    } else {
+        out_array_len(mut out, keys.len(), flex)
+        for i in 0u64..keys.len() {
+            out_str(mut out, keys[i], flex)
+            out_i32(mut out, 1i32)
+            out_str(mut out, b.adv_host, flex)
+            out_i32(mut out, b.adv_port)
+            out_i16(mut out, ERR_NONE)
+            out_null_str(mut out, .None, flex)
+            out_tag(mut out, flex)
+        }
+    }
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+priv fn handle_join_group(
+    mut b: BrokerState,
+    ver: i16,
+    corr_id: i32,
+    req: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let flex: bool = ver >= 6i16
+    let group_id: str = w_str(req, mut pos, flex)?
+    let _sess_ms: i32 = w_i32(req, mut pos)?
+    if ver >= 1i16 { let _reb_ms: i32 = w_i32(req, mut pos)? }
+    let member_id: str = w_str(req, mut pos, flex)?
+    let group_inst_id: Option<str> = if ver >= 5i16 { w_null_str(req, mut pos, flex)? } else { .None }
+    let proto_type: str = w_str(req, mut pos, flex)?
+    let (_pnull, pcnt) = w_array_len(req, mut pos, flex)?
+    let first_proto_name: str = ""
+    let first_proto_meta_off: u64 = 0u64
+    let first_proto_meta_len: u64 = 0u64
+    for i in 0u64..pcnt {
+        let pname: str = w_str(req, mut pos, flex)?
+        let (_ok, moff, mlen) = w_bytes_span(req, mut pos, flex)?
+        if flex { w_skip_tags(req, mut pos)? }
+        if i == 0u64 {
+            first_proto_name = pname
+            first_proto_meta_off = moff
+            first_proto_meta_len = mlen
+        }
+    }
+
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    if ver >= 2i16 { out_i32(mut out, 0i32) } // throttle_time_ms
+
+    // KIP-394: JoinGroup v4+ requires returning MEMBER_ID_REQUIRED (79) when member_id is empty.
+    if ver >= 4i16 && member_id.len() == 0u64 {
+        let seq: u64 = b.next_member_seq
+        b.next_member_seq += 1u64
+        let assigned_id: str = "blood-member-${seq}"
+        out_i16(mut out, ERR_MEMBER_ID_REQUIRED)
+        out_i32(mut out, -1i32) // generation_id
+        if ver >= 7i16 { out_null_str(mut out, .None, flex) } // protocol_type
+        if ver >= 7i16 { out_null_str(mut out, .None, flex) } else { out_str(mut out, "", flex) } // protocol_name
+        out_str(mut out, "", flex) // leader
+        if ver >= 9i16 { out.push_byte(0u8) } // skip_assignment
+        out_str(mut out, assigned_id, flex)
+        out_array_len(mut out, 0u64, flex) // members
+        out_tag(mut out, flex)
+        end_frame(mut out, fstart, 0u64)
+        return
+    }
+
+    let eff_member: str = if member_id.len() == 0u64 {
+        let seq: u64 = b.next_member_seq
+        b.next_member_seq += 1u64
+        "blood-member-${seq}"
+    } else {
+        member_id
+    }
+    let gen: i32 = (b.group_generations.lookup(group_id) ?? 0i32) + 1i32
+    b.group_generations.insert(group_id.clone(), gen)
+
+    out_i16(mut out, ERR_NONE)
+    out_i32(mut out, gen)
+    if ver >= 7i16 { out_null_str(mut out, .Some(proto_type), flex) }
+    if ver >= 7i16 { out_null_str(mut out, .Some(first_proto_name), flex) } else { out_str(mut out, first_proto_name, flex) }
+    out_str(mut out, eff_member, flex) // leader = self
+    if ver >= 9i16 { out.push_byte(0u8) } // skip_assignment
+    out_str(mut out, eff_member, flex) // member_id
+    out_array_len(mut out, 1u64, flex) // members
+    out_str(mut out, eff_member, flex)
+    if ver >= 5i16 { out_null_str(mut out, group_inst_id, flex) }
+    out_bytes(mut out, req[first_proto_meta_off..first_proto_meta_off + first_proto_meta_len], flex)
+    out_tag(mut out, flex)
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+priv fn handle_sync_group(
+    mut b: BrokerState,
+    ver: i16,
+    corr_id: i32,
+    req: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let flex: bool = ver >= 4i16
+    let group_id: str = w_str(req, mut pos, flex)?
+    let _gen: i32 = w_i32(req, mut pos)?
+    let member_id: str = w_str(req, mut pos, flex)?
+    if ver >= 3i16 { let _gi = w_null_str(req, mut pos, flex)? }
+    let proto_type: Option<str> = if ver >= 5i16 { w_null_str(req, mut pos, flex)? } else { .None }
+    let proto_name: Option<str> = if ver >= 5i16 { w_null_str(req, mut pos, flex)? } else { .None }
+    let (_anull, acnt) = w_array_len(req, mut pos, flex)?
+    let my_off: u64 = 0u64
+    let my_len: u64 = 0u64
+    let found_in_req: bool = false
+    for _ in 0u64..acnt {
+        let mid: str = w_str(req, mut pos, flex)?
+        let (_ok, aoff, alen) = w_bytes_span(req, mut pos, flex)?
+        if flex { w_skip_tags(req, mut pos)? }
+        let key: str = "$group_id:$mid"
+        b.group_assignments.insert(key, req[aoff..aoff + alen].to_vec())
+        if mid == member_id {
+            my_off = aoff
+            my_len = alen
+            found_in_req = true
+        }
+    }
+
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    if ver >= 1i16 { out_i32(mut out, 0i32) }
+    out_i16(mut out, ERR_NONE)
+    if ver >= 5i16 {
+        out_null_str(mut out, proto_type, flex)
+        out_null_str(mut out, proto_name, flex)
+    }
+    if found_in_req {
+        out_bytes(mut out, req[my_off..my_off + my_len], flex)
+    } else {
+        let key: str = "$group_id:$member_id"
+        match b.group_assignments.get_view(key) {
+            .Some(v) => out_bytes(mut out, v.view_of(), flex)
+            .None => { let empty: [u8] = b""; out_bytes(mut out, empty, flex) }
+        }
+    }
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+priv fn handle_heartbeat(ver: i16, corr_id: i32, mut out: std.bytes.Bytes) {
+    let flex: bool = ver >= 4i16
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    if ver >= 1i16 { out_i32(mut out, 0i32) }
+    out_i16(mut out, ERR_NONE)
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+priv fn handle_leave_group(
+    ver: i16,
+    corr_id: i32,
+    req: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let flex: bool = ver >= 4i16
+    let _gid: str = w_str(req, mut pos, flex)?
+    let mids: Vec<str> = []
+    let gids: Vec<Option<str>> = []
+    if ver <= 2i16 {
+        let _mid: str = w_str(req, mut pos, flex)?
+    } else {
+        let (_mnull, mcnt) = w_array_len(req, mut pos, flex)?
+        for _ in 0u64..mcnt {
+            let mid: str = w_str(req, mut pos, flex)?
+            let gi: Option<str> = w_null_str(req, mut pos, flex)?
+            if ver >= 5i16 { let _r = w_null_str(req, mut pos, flex)? }
+            if flex { w_skip_tags(req, mut pos)? }
+            mids.push(mid)
+            gids.push(gi)
+        }
+    }
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    if ver >= 1i16 { out_i32(mut out, 0i32) }
+    out_i16(mut out, ERR_NONE)
+    if ver >= 3i16 {
+        out_array_len(mut out, mids.len(), flex)
+        for i in 0u64..mids.len() {
+            out_str(mut out, mids[i], flex)
+            out_null_str(mut out, gids[i], flex)
+            out_i16(mut out, ERR_NONE)
+            out_tag(mut out, flex)
+        }
+    }
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+priv fn handle_offset_commit(
+    mut b: BrokerState,
+    ver: i16,
+    corr_id: i32,
+    req: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let flex: bool = ver >= 8i16
+    let group_id: str = w_str(req, mut pos, flex)?
+    if ver >= 1i16 {
+        let _gen: i32 = w_i32(req, mut pos)?
+        let _mid: str = w_str(req, mut pos, flex)?
+    }
+    if ver >= 7i16 { let _gi = w_null_str(req, mut pos, flex)? }
+    if ver >= 2i16 && ver <= 4i16 { let _ret = w_i64(req, mut pos)? }
+    let (_tnull, nt) = w_array_len(req, mut pos, flex)?
+
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    if ver >= 3i16 { out_i32(mut out, 0i32) }
+    out_array_len(mut out, nt, flex)
+    for _ in 0u64..nt {
+        let tname: str = w_str(req, mut pos, flex)?
+        let (_pnull, np) = w_array_len(req, mut pos, flex)?
+        out_str(mut out, tname, flex)
+        out_array_len(mut out, np, flex)
+        for _ in 0u64..np {
+            let pid: i32 = w_i32(req, mut pos)?
+            let coff: i64 = w_i64(req, mut pos)?
+            if ver >= 6i16 { let _ep = w_i32(req, mut pos)? }
+            let _meta = w_null_str(req, mut pos, flex)?
+            if flex { w_skip_tags(req, mut pos)? }
+            b.committed_offsets.insert("$group_id:$tname:$pid", coff)
+            out_i32(mut out, pid)
+            out_i16(mut out, ERR_NONE)
+            out_tag(mut out, flex)
+        }
+        if flex { w_skip_tags(req, mut pos)? }
+        out_tag(mut out, flex)
+    }
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+priv fn handle_offset_fetch(
+    b: BrokerState,
+    ver: i16,
+    corr_id: i32,
+    req: [u8],
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let flex: bool = ver >= 6i16
+    let fstart: u64 = begin_frame(mut out, corr_id, flex)
+    if ver >= 3i16 { out_i32(mut out, 0i32) }
+
+    if ver <= 7i16 {
+        let group_id: str = w_str(req, mut pos, flex)?
+        let (tnull, nt) = w_array_len(req, mut pos, flex)?
+        if tnull {
+            out_array_len(mut out, 0u64, flex)
+        } else {
+            out_array_len(mut out, nt, flex)
+            for _ in 0u64..nt {
+                let tname: str = w_str(req, mut pos, flex)?
+                let (_pnull, np) = w_array_len(req, mut pos, flex)?
+                out_str(mut out, tname, flex)
+                out_array_len(mut out, np, flex)
+                for _ in 0u64..np {
+                    let pid: i32 = w_i32(req, mut pos)?
+                    let coff: i64 = b.committed_offsets.lookup("$group_id:$tname:$pid") ?? -1i64
+                    out_i32(mut out, pid)
+                    out_i64(mut out, coff)
+                    if ver >= 5i16 { out_i32(mut out, -1i32) } // committed_leader_epoch
+                    out_null_str(mut out, .None, flex)
+                    out_i16(mut out, ERR_NONE)
+                    out_tag(mut out, flex)
+                }
+                if flex { w_skip_tags(req, mut pos)? }
+                out_tag(mut out, flex)
+            }
+        }
+        if ver >= 2i16 { out_i16(mut out, ERR_NONE) }
+    } else {
+        // v8 batched groups format
+        let (_gnull, ng) = w_array_len(req, mut pos, flex)?
+        out_array_len(mut out, ng, flex)
+        for _ in 0u64..ng {
+            let group_id: str = w_str(req, mut pos, flex)?
+            let (tnull, nt) = w_array_len(req, mut pos, flex)?
+            out_str(mut out, group_id, flex)
+            if tnull {
+                out_array_len(mut out, 0u64, flex)
+            } else {
+                out_array_len(mut out, nt, flex)
+                for _ in 0u64..nt {
+                    let tname: str = w_str(req, mut pos, flex)?
+                    let (_pnull, np) = w_array_len(req, mut pos, flex)?
+                    out_str(mut out, tname, flex)
+                    out_array_len(mut out, np, flex)
+                    for _ in 0u64..np {
+                        let pid: i32 = w_i32(req, mut pos)?
+                        let coff: i64 = b.committed_offsets.lookup("$group_id:$tname:$pid") ?? -1i64
+                        out_i32(mut out, pid)
+                        out_i64(mut out, coff)
+                        out_i32(mut out, -1i32)
+                        out_null_str(mut out, .None, flex)
+                        out_i16(mut out, ERR_NONE)
+                        out_tag(mut out, flex)
+                    }
+                    if flex { w_skip_tags(req, mut pos)? }
+                    out_tag(mut out, flex)
+                }
+            }
+            if flex { w_skip_tags(req, mut pos)? }
+            out_i16(mut out, ERR_NONE)
+            out_tag(mut out, flex)
+        }
+    }
+    out_tag(mut out, flex)
+    end_frame(mut out, fstart, 0u64)
+}
+
+/// Dispatches one complete Kafka request body (`req_body` excludes the 4-byte length prefix).
+/// Writes framed response (including its 4-byte length prefix) into `out`.
+pub fn dispatch_request(
+    mut b: BrokerState,
+    mut req_body: [u8],
+    mut out: std.bytes.Bytes,
+) -> DispatchOutcome needs { std.sys.Fs } fails { WireError } {
+    let pos: u64 = 0u64
+    let api_key: i16 = w_i16(req_body, mut pos)?
+    let api_ver: i16 = w_i16(req_body, mut pos)?
+    let corr_id: i32 = w_i32(req_body, mut pos)?
+    // client_id is ALWAYS legacy i16 nullable string even in flexible Request Header v2!
+    let _client_id = w_legacy_null_str(req_body, mut pos)?
+    if is_flexible_version(api_key, api_ver) {
+        w_skip_tags(req_body, mut pos)?
+    }
+
+    if api_key == 18i16 {
+        handle_api_versions(api_ver, corr_id, mut out)
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    } else if api_key == 0i16 {
+        let send_resp: bool = handle_produce(mut b, api_ver, corr_id, mut req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: send_resp, sendfile: SendfilePlan {} }
+    } else if api_key == 1i16 {
+        let sf: SendfilePlan = handle_fetch(mut b, api_ver, corr_id, req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: true, sendfile: sf }
+    } else if api_key == 2i16 {
+        handle_list_offsets(b, api_ver, corr_id, req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    } else if api_key == 3i16 {
+        handle_metadata(mut b, api_ver, corr_id, req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    } else if api_key == 19i16 {
+        handle_create_topics(mut b, api_ver, corr_id, req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    } else if api_key == 22i16 {
+        handle_init_producer_id(mut b, api_ver, corr_id, req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    } else if api_key == 10i16 {
+        handle_find_coordinator(b, api_ver, corr_id, req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    } else if api_key == 11i16 {
+        handle_join_group(mut b, api_ver, corr_id, req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    } else if api_key == 14i16 {
+        handle_sync_group(mut b, api_ver, corr_id, req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    } else if api_key == 12i16 {
+        handle_heartbeat(api_ver, corr_id, mut out)
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    } else if api_key == 13i16 {
+        handle_leave_group(api_ver, corr_id, req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    } else if api_key == 8i16 {
+        handle_offset_commit(mut b, api_ver, corr_id, req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    } else if api_key == 9i16 {
+        handle_offset_fetch(b, api_ver, corr_id, req_body, mut pos, mut out)?
+        return DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+    }
+
+    // Unknown API key: return UNSUPPORTED_VERSION with v0 header
+    let fstart: u64 = begin_frame(mut out, corr_id, false)
+    out_i16(mut out, ERR_UNSUPPORTED_VERSION)
+    end_frame(mut out, fstart, 0u64)
+    DispatchOutcome { send_response: true, sendfile: SendfilePlan {} }
+}

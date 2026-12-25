@@ -1,0 +1,603 @@
+/// Kafka v2 `.log` + `.index` segment storage, sparse offset indexing, rolling, and crash recovery.
+///
+/// Uses Kafka's authentic 8-byte sparse `.index` (1 entry per `index_interval`, default 4 KiB)
+/// with a 1-slot sequential Fetch cursor cache so memory footprint stays O(log_bytes / 4 KiB)
+/// (~2 KiB per MiB of log, zero unbounded per-batch `Vec` growth!) while sequential Fetch runs
+/// with zero `pread` syscalls and kernel zero-copy `std.sys.Net.sendfile`.
+///
+/// All filesystem I/O goes through `std.sys.Fs` so the exact same code runs against real
+/// Linux files (`std.sys.SystemFs`) AND deterministic crash/fault injection (`std.sim.SimDisk` +
+/// `std.sys.SimFs`).
+namespace kafka_blood
+
+pub const DEFAULT_INDEX_INTERVAL: u64 = 4096u64
+pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 1_073_741_824u64 // 1 GiB
+
+@derive(Copy, Eq, Show)
+pub enum SegmentError {
+    Io,
+    Batch(BatchError),
+    InvalidOffset,
+    EmptyLog,
+}
+
+/// Durability policy on Produce append:
+/// - `None`: OS page cache (matches Kafka default `flush.messages=Long.MAX_VALUE`).
+/// - `Ordered`: `fdatasync` (`std.os.SyncMode.Ordered`) on `.log` and updated `.index`.
+/// - `Stable`: full `fsync` (`std.os.SyncMode.Stable`) on `.log` and updated `.index`
+///   (exact literal parity with Apache Kafka's `FileChannel.force(true)`).
+@derive(Copy, Eq, Show)
+pub enum FsyncMode {
+    None,
+    Ordered,
+    Stable,
+}
+
+/// Exact 8-byte on-disk Kafka `.index` entry: `(relativeOffset: u32 BE, physicalPosition: u32 BE)`.
+@derive(Copy, Eq)
+pub struct IndexEntry {
+    pub rel_offset: u32,
+    pub position: u32,
+}
+
+/// Non-linear metadata for one `.log` + `.index` segment (paired with linear fds in `PartitionLog`).
+/// Holds ONLY Kafka's sparse 4 KiB `.index` plus a 16-byte sequential Fetch cursor cache.
+pub struct SegmentMeta {
+    pub base_offset: i64,
+    pub next_offset: i64,
+    pub size: u64,
+    pub bytes_since_index: u64,
+    pub index_interval: u64,
+    pub log_path: str,
+    pub idx_path: str,
+    pub index_entries: Vec<IndexEntry>,
+    pub truncated_bytes: u64,
+    pub last_fetch_next_off: i64 = -1i64,
+    pub last_fetch_next_pos: u64 = 0u64,
+}
+
+/// Linear partition log owning active & historical `.log`/`.index` descriptors.
+pub linear struct PartitionLog {
+    pub topic: str,
+    pub partition: i32,
+    pub dir: str,
+    pub log_start_offset: i64,
+    pub hwm: i64,
+    pub leo: i64,
+    pub max_segment_bytes: u64,
+    pub index_interval: u64,
+    pub fsync_mode: FsyncMode,
+    pub metas: Vec<SegmentMeta>,
+    pub log_fds: Vec<std.os.Fd>,
+    pub idx_fds: Vec<std.os.Fd>,
+}
+
+/// Formats a non-negative offset as Kafka's exact 20-digit zero-padded string.
+pub fn format_offset_20(offset: i64) -> str {
+    let v: u64 = if offset < 0i64 { 0u64 } else { offset.to_u64() }
+    let digits: [u8; 20] = [48u8; 20]
+    let x: u64 = v
+    let i: u64 = 20u64
+    while i > 0u64 {
+        i -= 1u64
+        digits[i] = (48u64 + (x % 10u64)).to_u8()
+        x = x / 10u64
+    }
+    std.text.from_utf8_slice(digits) catch { std.Malformed { .. } => "00000000000000000000" }
+}
+
+/// Writes all bytes in `data` starting at `file_off` via `Fs.write_at`, handling short writes.
+/// On error after partial progress, caller should truncate back to `file_off`.
+pub fn write_all_at(fd: std.os.Fd, file_off: u64, data: [u8]) needs { std.sys.Fs } fails { SegmentError } {
+    let n: u64 = data.len()
+    let written: u64 = 0u64
+    while written < n {
+        let w: u64 = std.sys.Fs.write_at(fd, file_off + written, data[written..n]) catch {
+            std.sys.IoError { .. } => fail SegmentError.Io
+        }
+        if w == 0u64 { fail SegmentError.Io }
+        written += w
+    }
+}
+
+/// Reads an entire file descriptor into `out` via `Fs.read_at` chunks (works on both `SystemFs` and `SimFs`).
+pub fn read_all_fd(fd: std.os.Fd, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { SegmentError } {
+    let sz: u64 = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => fail SegmentError.Io }
+    out.clear()
+    if sz == 0u64 { return 0u64 }
+    out.reserve(sz)
+    let pos: u64 = 0u64
+    while pos < sz {
+        let rem: u64 = sz - pos
+        let want: u64 = if rem > 1_048_576u64 { 1_048_576u64 } else { rem }
+        let got: u64 = std.sys.Fs.read_at(fd, pos, want, mut out) catch {
+            std.sys.IoError { .. } => fail SegmentError.Io
+        }
+        if got == 0u64 { break }
+        pos += got
+    }
+    out.len()
+}
+
+/// Serializes `entries` into Kafka's exact 8-byte BE `.index` wire format and replaces `idx_fd` contents.
+pub fn rewrite_index_fd(idx_fd: std.os.Fd, entries: [IndexEntry], do_sync: bool) needs { std.sys.Fs } fails { SegmentError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(entries.len() * 8u64)
+    for i in 0u64..entries.len() {
+        let e: IndexEntry = entries[i]
+        buf.push_u32_be(e.rel_offset)
+        buf.push_u32_be(e.position)
+    }
+    std.sys.Fs.truncate(idx_fd, 0u64) catch { std.sys.IoError { .. } => fail SegmentError.Io }
+    if buf.len() > 0u64 {
+        write_all_at(idx_fd, 0u64, buf.view_of())?
+    }
+    if do_sync {
+        std.sys.Fs.sync(idx_fd, std.os.SyncMode.Stable) catch { std.sys.IoError { .. } => fail SegmentError.Io }
+    }
+}
+
+/// Scans an existing `.log` file from byte 0, verifying every Kafka v2 RecordBatch header + CRC-32C.
+/// Any torn or corrupted tail batch is truncated cleanly (`Fs.truncate`), and `.index` is rebuilt
+/// in lockstep so every index entry points to a verified batch boundary.
+@overflow(wrap)
+pub fn recover_segment(
+    log_fd: std.os.Fd,
+    idx_fd: std.os.Fd,
+    base_offset: i64,
+    index_interval: u64,
+    log_path: str,
+    idx_path: str,
+) -> SegmentMeta needs { std.sys.Fs } fails { SegmentError } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let file_size: u64 = read_all_fd(log_fd, mut raw)?
+    let d: [u8] = raw.view_of()
+
+    let entries: Vec<IndexEntry> = []
+    let pos: u64 = 0u64
+    let next_off: i64 = base_offset
+    let has_batches: bool = false
+    let bytes_since_idx: u64 = 0u64
+    let torn: bool = false
+
+    while pos < file_size {
+        let hdr_res = try parse_batch_header(d, pos)
+        match hdr_res {
+            .Ok(hdr) => {
+                if !verify_batch_crc(d, pos, hdr) {
+                    torn = true
+                    break
+                }
+                if hdr.base_offset < base_offset {
+                    torn = true
+                    break
+                }
+                if has_batches && hdr.base_offset < next_off {
+                    torn = true
+                    break
+                }
+                if entries.len() == 0u64 || bytes_since_idx >= index_interval {
+                    let rel: u32 = (hdr.base_offset - base_offset).to_u32()
+                    entries.push(IndexEntry { rel_offset: rel, position: pos.to_u32() })
+                    bytes_since_idx = 0u64
+                }
+                let last_off: i64 = hdr.base_offset + hdr.last_offset_delta.to_i64()
+                has_batches = true
+                next_off = last_off + 1i64
+                pos += hdr.total_len
+                bytes_since_idx += hdr.total_len
+            }
+            .Err(_) => {
+                torn = true
+                break
+            }
+        }
+    }
+
+    let truncated_bytes: u64 = file_size - pos
+    if torn || truncated_bytes > 0u64 {
+        std.sys.Fs.truncate(log_fd, pos) catch { std.sys.IoError { .. } => fail SegmentError.Io }
+        std.sys.Fs.sync(log_fd, std.os.SyncMode.Stable) catch { std.sys.IoError { .. } => fail SegmentError.Io }
+        rewrite_index_fd(idx_fd, entries.view_of(), true)?
+    } else {
+        let idx_sz: u64 = std.sys.Fs.size(idx_fd) catch { std.sys.IoError { .. } => 0u64 }
+        if idx_sz != entries.len() * 8u64 {
+            rewrite_index_fd(idx_fd, entries.view_of(), false)?
+        }
+    }
+
+    SegmentMeta {
+        base_offset,
+        next_offset: next_off,
+        size: pos,
+        bytes_since_index: bytes_since_idx,
+        index_interval,
+        log_path: log_path.clone(),
+        idx_path: idx_path.clone(),
+        index_entries: entries,
+        truncated_bytes,
+    }
+}
+
+/// Opens (or creates) one segment pair `<dir>/<20-digit>.log` + `.index` and recovers any torn tail.
+pub fn open_segment_pair(
+    dir: str,
+    base_offset: i64,
+    index_interval: u64,
+) -> (SegmentMeta, std.os.Fd, std.os.Fd) needs { std.sys.Fs } fails { SegmentError } {
+    let stem: str = format_offset_20(base_offset)
+    let log_path: str = "$dir/$stem.log"
+    let idx_path: str = "$dir/$stem.index"
+    let log_fd: std.os.Fd = std.sys.Fs.open(log_path, std.sys.OpenHow.ReadWriteCreate) catch {
+        std.sys.IoError { .. } => fail SegmentError.Io
+    }
+    let idx_res = try std.sys.Fs.open(idx_path, std.sys.OpenHow.ReadWriteCreate)
+    let idx_fd: std.os.Fd = match move idx_res {
+        .Ok(fd) => move fd
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move log_fd)
+            fail SegmentError.Io
+        }
+    }
+    let rec_res = try recover_segment(log_fd, idx_fd, base_offset, index_interval, log_path, idx_path)
+    match move rec_res {
+        .Ok(meta) => {
+            // POSIX crash durability: flush parent directory entry so newly created `.log`/`.index`
+            // files cannot vanish on sudden power loss (verified by `std.sim.SimDisk`).
+            let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+            (meta, move log_fd, move idx_fd)
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move log_fd)
+            std.sys.Fs.close_quiet(move idx_fd)
+            fail e
+        }
+    }
+}
+
+/// Parses a 20-digit `<offset>.log` filename into `Some(base_offset)`, else `None`.
+pub fn parse_log_filename(name: str) -> Option<i64> {
+    if name.len() != 24u64 || !name.ends_with(".log") { return .None }
+    let stem: view str = name[0u64..20u64]
+    let v: u64 = std.num.parse_u64(stem) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v.to_i64())
+}
+
+/// Opens or creates a partition log directory, discovering and recovering all existing segments in offset order.
+pub fn PartitionLog.open(
+    topic: str,
+    partition: i32,
+    dir: str,
+    max_segment_bytes: u64,
+    index_interval: u64,
+    fsync_mode: FsyncMode,
+) -> PartitionLog needs { std.sys.Fs } fails { SegmentError } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail SegmentError.Io }
+    if (try std.path.parent(dir)) is .Ok(parent_dir) && parent_dir.len() > 0u64 {
+        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir))
+    }
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+    let base_offsets: Vec<i64> = []
+    let listed = try std.sys.Fs.list(dir)
+    if listed is .Ok(entries) {
+        for i in 0u64..entries.len() {
+            if parse_log_filename(entries[i].name) is .Some(off) {
+                base_offsets.push(off)
+            }
+        }
+    }
+    if base_offsets.len() == 0u64 {
+        base_offsets.push(0i64)
+    } else {
+        base_offsets.sort()
+    }
+
+    let metas: Vec<SegmentMeta> = []
+    let log_fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let idx_fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+
+    for i in 0u64..base_offsets.len() {
+        let opened = try open_segment_pair(dir, base_offsets[i], index_interval)
+        match move opened {
+            .Ok((meta, lfd, ifd)) => {
+                metas.push(move meta)
+                log_fds.push_linear(move lfd)
+                idx_fds.push_linear(move ifd)
+            }
+            .Err(e) => {
+                Vec.drain_with(move log_fds) { move fd => std.sys.Fs.close_quiet(move fd) }
+                Vec.drain_with(move idx_fds) { move fd => std.sys.Fs.close_quiet(move fd) }
+                fail e
+            }
+        }
+    }
+
+    let start_off: i64 = metas[0u64].base_offset
+    let leo: i64 = metas[metas.len() - 1u64].next_offset
+    PartitionLog {
+        topic: topic.clone(),
+        partition,
+        dir: dir.clone(),
+        log_start_offset: start_off,
+        hwm: leo,
+        leo,
+        max_segment_bytes,
+        index_interval,
+        fsync_mode,
+        metas,
+        log_fds,
+        idx_fds,
+    }
+}
+
+/// Closes all open segment descriptors cleanly (consuming the linear `PartitionLog`).
+pub fn PartitionLog.close(move p: PartitionLog) needs { std.sys.Fs } {
+    let PartitionLog { log_fds, idx_fds, .. } = move p
+    Vec.drain_with(move log_fds) { move fd => std.sys.Fs.close_quiet(move fd) }
+    Vec.drain_with(move idx_fds) { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+/// Appends one or more validated Kafka v2 RecordBatches to the active segment (rolling if needed).
+/// Patches `baseOffset` and `partitionLeaderEpoch` in-place, writes `.log` + sparse `.index`,
+/// honors `fsync_mode` (`None`, `Ordered` = `fdatasync`, `Stable` = full `fsync`), and updates `leo`/`hwm`.
+/// Zero per-request heap allocations!
+@overflow(wrap)
+pub fn PartitionLog.append_batches(
+    mut p: PartitionLog,
+    mut raw: [u8],
+) -> (i64, u64) needs { std.sys.Fs } fails { SegmentError } {
+    let n: u64 = raw.len()
+    if n == 0u64 { fail SegmentError.Batch(BatchError.Truncated) }
+
+    // Roll to a new segment if active segment would exceed max_segment_bytes (and is non-empty).
+    let last_idx: u64 = p.metas.len() - 1u64
+    if p.metas[last_idx].size > 0u64 && p.metas[last_idx].size + n > p.max_segment_bytes {
+        let (new_meta, new_lfd, new_ifd) = open_segment_pair(p.dir, p.leo, p.index_interval)?
+        p.metas.push(move new_meta)
+        p.log_fds.push_linear(move new_lfd)
+        p.idx_fds.push_linear(move new_ifd)
+        last_idx = p.metas.len() - 1u64
+    }
+
+    // Validate all batches + CRC-32C and patch baseOffset in place.
+    let base_off: i64 = p.leo
+    let (new_leo, _batch_cnt, rec_cnt): (i64, u64, u64) = validate_and_patch_batches(mut raw, base_off, 0i32) catch {
+        err => fail SegmentError.Batch(err)
+    }
+
+    let write_pos: u64 = p.metas[last_idx].size
+    let write_res = try write_all_at(p.log_fds[last_idx], write_pos, raw)
+    if write_res is .Err(e) {
+        let _ = try std.sys.Fs.truncate(p.log_fds[last_idx], write_pos)
+        fail e
+    }
+
+    // Sparse 4 KiB `.index` update (8 bytes per 4 KiB of log — zero unbounded batch_dir!).
+    let seg_base: i64 = p.metas[last_idx].base_offset
+    let orig_idx_count: u64 = p.metas[last_idx].index_entries.len()
+    let bytes_since: u64 = p.metas[last_idx].bytes_since_index
+    let interval: u64 = p.metas[last_idx].index_interval
+    let pos: u64 = 0u64
+    let idx_written: u64 = 0u64
+    let idx_entry_buf: [u8; 8] = [0u8; 8]
+
+    while pos < n {
+        let b_base: i64 = read_i64_be(raw, pos)
+        let b_len: u64 = 12u64 + read_i32_be(raw, pos + 8u64).to_u64()
+        let phys_pos: u64 = write_pos + pos
+        if (orig_idx_count + idx_written == 0u64) || bytes_since >= interval {
+            let rel: u32 = (b_base - seg_base).to_u32()
+            let pos32: u32 = phys_pos.to_u32()
+            put_u32_be(mut idx_entry_buf, 0u64, rel)
+            put_u32_be(mut idx_entry_buf, 4u64, pos32)
+            let idx_write_res = try write_all_at(p.idx_fds[last_idx], (orig_idx_count + idx_written) * 8u64, idx_entry_buf)
+            if idx_write_res is .Err(e) {
+                p.metas[last_idx].index_entries.truncate(orig_idx_count)
+                let _ = try std.sys.Fs.truncate(p.log_fds[last_idx], write_pos)
+                let _ = try std.sys.Fs.truncate(p.idx_fds[last_idx], orig_idx_count * 8u64)
+                fail e
+            }
+            p.metas[last_idx].index_entries.push(IndexEntry { rel_offset: rel, position: pos32 })
+            idx_written += 1u64
+            bytes_since = 0u64
+        }
+        pos += b_len
+        bytes_since += b_len
+    }
+
+    let sync_opt: Option<std.os.SyncMode> = match p.fsync_mode {
+        FsyncMode.None => .None
+        FsyncMode.Ordered => .Some(std.os.SyncMode.Ordered)
+        FsyncMode.Stable => .Some(std.os.SyncMode.Stable)
+    }
+    if sync_opt is .Some(smode) {
+        let sync_res = try std.sys.Fs.sync(p.log_fds[last_idx], smode)
+        if sync_res is .Err(_) {
+            p.metas[last_idx].index_entries.truncate(orig_idx_count)
+            let _ = try std.sys.Fs.truncate(p.log_fds[last_idx], write_pos)
+            let _ = try std.sys.Fs.truncate(p.idx_fds[last_idx], orig_idx_count * 8u64)
+            fail SegmentError.Io
+        }
+        if idx_written > 0u64 {
+            let _ = try std.sys.Fs.sync(p.idx_fds[last_idx], smode)
+        }
+    }
+
+    p.metas[last_idx].size = write_pos + n
+    p.metas[last_idx].bytes_since_index = bytes_since
+    p.metas[last_idx].next_offset = new_leo
+    p.leo = new_leo
+    p.hwm = new_leo
+    (base_off, rec_cnt)
+}
+
+/// Scans forward from sparse-index `scan_pos` in `log_fd` (typically <= 4 KiB = 1 `read_at`)
+/// to locate the first batch whose `last_offset >= fetch_offset`.
+/// Returns `(found, batch_pos, batch_len, batch_next_offset)`.
+@overflow(wrap)
+priv fn scan_start_batch(
+    log_fd: std.os.Fd,
+    scan_pos: u64,
+    seg_size: u64,
+    fetch_offset: i64,
+) -> (bool, u64, u64, i64) needs { std.sys.Fs } {
+    let cur: u64 = scan_pos
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    while cur < seg_size {
+        let rem: u64 = seg_size - cur
+        let want: u64 = if rem > 8192u64 { 8192u64 } else { rem }
+        buf.clear()
+        let got: u64 = std.sys.Fs.read_at(log_fd, cur, want, mut buf) catch {
+            std.sys.IoError { .. } => return (false, 0u64, 0u64, -1i64)
+        }
+        if got < 27u64 { return (false, 0u64, 0u64, -1i64) }
+        let d: [u8] = buf.view_of()
+        let off_in_buf: u64 = 0u64
+        while off_in_buf + 27u64 <= got {
+            let b_base: i64 = read_i64_be(d, off_in_buf)
+            let blen_i: i32 = read_i32_be(d, off_in_buf + 8u64)
+            if blen_i < BATCH_MIN_LENGTH { return (false, 0u64, 0u64, -1i64) }
+            let total_len: u64 = 12u64 + blen_i.to_u64()
+            let last_delta: i32 = read_i32_be(d, off_in_buf + 23u64)
+            let last_off: i64 = b_base + last_delta.to_i64()
+            if last_off >= fetch_offset {
+                return (true, cur + off_in_buf, total_len, last_off + 1i64)
+            }
+            if off_in_buf + total_len <= got {
+                off_in_buf += total_len
+            } else {
+                cur += off_in_buf + total_len
+                off_in_buf = got + 1u64 // exit inner loop to read next chunk from new `cur`
+            }
+        }
+        if off_in_buf <= got {
+            cur += off_in_buf
+        }
+    }
+    (false, 0u64, 0u64, -1i64)
+}
+
+/// Sparse-`.index` + sequential-cursor O(log N) lookup of `(seg_idx, file_offset, byte_len)` for Fetch.
+/// - Sequential consumers hit the 1-slot cursor cache with ZERO `pread` syscalls!
+/// - End boundary aligns to an exact `RecordBatch` start via binary search in `.index` (ZERO syscalls!),
+///   always serving whole batches and at least 1 full batch (KIP-74).
+@overflow(wrap)
+pub fn PartitionLog.lookup_fetch(
+    mut p: PartitionLog,
+    fetch_offset: i64,
+    max_bytes: u64,
+) -> (u64, u64, u64) needs { std.sys.Fs } {
+    if fetch_offset < p.log_start_offset || fetch_offset >= p.leo || p.metas.len() == 0u64 {
+        return (0u64, 0u64, 0u64)
+    }
+    // 1. Find segment containing fetch_offset.
+    let seg_idx: u64 = 0u64
+    let lo_s: u64 = 0u64
+    let hi_s: u64 = p.metas.len()
+    while lo_s < hi_s {
+        let mid: u64 = lo_s + ((hi_s - lo_s) >> 1u64)
+        if p.metas[mid].base_offset <= fetch_offset {
+            seg_idx = mid
+            lo_s = mid + 1u64
+        } else {
+            hi_s = mid
+        }
+    }
+    let seg_size: u64 = p.metas[seg_idx].size
+    let seg_base: i64 = p.metas[seg_idx].base_offset
+    let seg_next: i64 = p.metas[seg_idx].next_offset
+    if seg_size == 0u64 || fetch_offset >= seg_next {
+        return (seg_idx, 0u64, 0u64)
+    }
+
+    // 2. Locate exact batch start_pos (0 syscalls on sequential hit or exact .index match, else 1 small read_at).
+    let start_pos: u64 = 0u64
+    let know_first: bool = false
+    let first_len: u64 = 0u64
+    let first_next_off: i64 = -1i64
+
+    if p.metas[seg_idx].last_fetch_next_off == fetch_offset && p.metas[seg_idx].last_fetch_next_pos < seg_size {
+        start_pos = p.metas[seg_idx].last_fetch_next_pos
+    } else {
+        let entries: [IndexEntry] = p.metas[seg_idx].index_entries.view_of()
+        let ne: u64 = entries.len()
+        let scan_pos: u64 = 0u64
+        let exact_hit: bool = false
+        if ne > 0u64 {
+            let target_rel: u32 = (fetch_offset - seg_base).to_u32()
+            let lo: u64 = 0u64
+            let hi: u64 = ne
+            let best: u64 = 0u64
+            while lo < hi {
+                let mid: u64 = lo + ((hi - lo) >> 1u64)
+                if entries[mid].rel_offset <= target_rel {
+                    best = mid
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            scan_pos = entries[best].position.to_u64()
+            if entries[best].rel_offset == target_rel {
+                exact_hit = true
+            }
+        }
+        if exact_hit {
+            start_pos = scan_pos
+        } else {
+            let (found, bpos, blen, bnext) = scan_start_batch(p.log_fds[seg_idx], scan_pos, seg_size, fetch_offset)
+            if !found { return (seg_idx, 0u64, 0u64) }
+            start_pos = bpos
+            know_first = true
+            first_len = blen
+            first_next_off = bnext
+        }
+    }
+
+    // 3. Find whole-batch-aligned end_pos <= start_pos + max_bytes (0 syscalls via EOF or sparse .index!).
+    if seg_size - start_pos <= max_bytes {
+        p.metas[seg_idx].last_fetch_next_off = seg_next
+        p.metas[seg_idx].last_fetch_next_pos = seg_size
+        return (seg_idx, start_pos, seg_size - start_pos)
+    }
+
+    let limit_pos: u64 = start_pos + max_bytes
+    let entries: [IndexEntry] = p.metas[seg_idx].index_entries.view_of()
+    let ne: u64 = entries.len()
+    if ne > 0u64 {
+        let lo: u64 = 0u64
+        let hi: u64 = ne
+        let has_best: bool = false
+        let best_idx: u64 = 0u64
+        while lo < hi {
+            let mid: u64 = lo + ((hi - lo) >> 1u64)
+            if entries[mid].position.to_u64() <= limit_pos {
+                has_best = true
+                best_idx = mid
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if has_best && entries[best_idx].position.to_u64() > start_pos {
+            let end_pos: u64 = entries[best_idx].position.to_u64()
+            let next_off: i64 = seg_base + entries[best_idx].rel_offset.to_i64()
+            p.metas[seg_idx].last_fetch_next_off = next_off
+            p.metas[seg_idx].last_fetch_next_pos = end_pos
+            return (seg_idx, start_pos, end_pos - start_pos)
+        }
+    }
+
+    // Fallback (single batch > max_bytes or max_bytes < index_interval): serve at least 1 whole batch (KIP-74).
+    if !know_first {
+        let (found, _bpos, blen, bnext) = scan_start_batch(p.log_fds[seg_idx], start_pos, seg_size, fetch_offset)
+        if !found { return (seg_idx, 0u64, 0u64) }
+        first_len = blen
+        first_next_off = bnext
+    }
+    p.metas[seg_idx].last_fetch_next_off = first_next_off
+    p.metas[seg_idx].last_fetch_next_pos = start_pos + first_len
+    (seg_idx, start_pos, first_len)
+}

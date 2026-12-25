@@ -1,0 +1,13 @@
+{
+  "engine": "apache-kafka-4.4.0-kraft",
+  "mode": "fsync",
+  "gc": "g1gc",
+  "heap_mb": 1024,
+  "pin_cores": "0-1",
+  "addr": "127.0.0.1:9092",
+  "pid": 99548,
+  "work_dir": "/home/antigravity/blood-bench/baselines/kafka/work/run-fsync-g1gc-9092",
+  "cold_start_ms": 4271.74,
+  "idle_vm_rss_kib": 387368,
+  "idle_vm_hwm_kib": 387368
+}

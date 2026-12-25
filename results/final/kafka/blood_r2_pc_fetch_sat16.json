@@ -1,0 +1,13 @@
+{
+  "addr": "127.0.0.1:9092",
+  "topic": "sat16-r2-pc",
+  "total_records": 438752,
+  "total_wire_mb": 222.9428768157959,
+  "elapsed_ms": 396.252,
+  "throughput_msg_s": 1107252.4055917307,
+  "throughput_mb_s": 562.6277183097305,
+  "fetch_calls": 223,
+  "p50_us": 436.859,
+  "p99_us": 1092.921,
+  "p999_us": 1754.525
+}

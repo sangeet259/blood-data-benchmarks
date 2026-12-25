@@ -1,0 +1,2 @@
+start.time, end.time, data.consumed.in.MB, MB.sec, data.consumed.in.nMsg, nMsg.sec, rebalance.time.ms, fetch.time.ms, fetch.MB.sec, fetch.nMsg.sec
+2026-12-25 08:43:39:862, 2026-12-25 08:43:41:162, 97.6563, 75.1202, 200000, 153846.1538, 544, 756, 129.1749, 264550.2646

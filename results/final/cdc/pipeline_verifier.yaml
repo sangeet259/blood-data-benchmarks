@@ -1,0 +1,62 @@
+http:
+  enabled: false
+
+logger:
+  level: ERROR
+
+metrics:
+  none: {}
+
+cache_resources:
+  - label: dedup_window
+    lru:
+      cap: 4096
+
+input:
+  file:
+    paths:
+      - "${INPUT_PATH}"
+    scanner:
+      lines: {}
+
+pipeline:
+  threads: ${PIPELINE_THREADS:1}
+  processors:
+    - mapping: |
+        let op = this.op.string()
+        let tbl = this.source.table.string()
+        let amt = this.after.amount_cents.number().catch(-1)
+        root = if $op != "u" || $tbl == "refunds" || this.after == null || $amt < 15000 {
+          deleted()
+        } else {
+          this
+        }
+
+    - dedupe:
+        cache: dedup_window
+        key: '${! json("source.table") + "#" + json("after.id").string() }'
+
+    - mapping: |
+        let amt = this.after.amount_cents.number()
+        let ssn = this.after.ssn.string()
+        let last4 = if $ssn.length() >= 4 { $ssn.slice($ssn.length() - 4) } else { $ssn }
+        root.bucket = if $amt >= 75000 {
+          "whale"
+        } else if $amt >= 30000 {
+          "silver"
+        } else {
+          "bronze"
+        }
+        root.ccy = this.after.currency.string()
+        root.cust_hash = this.after.email.string().hash("sha256").encode("hex")
+        root.lsn_num = this.source.lsn.number()
+        root.masked_id = "MASKED-" + $last4
+        root.pk = this.after.id.number()
+        root.tbl = this.source.table.string()
+        root.tx_amt = $amt
+        root.tx_op = this.op.string()
+
+output:
+  file:
+    path: "${OUTPUT_PATH}"
+    codec: lines

@@ -1,0 +1,15 @@
+{
+  "label": "rc_default_4t",
+  "cmd": "taskset -c 0-3 /home/antigravity/blood-bench/cdc-bench/baseline/bin/redpanda-connect run /home/antigravity/blood-bench/cdc-bench/baseline/config/pipeline.yaml",
+  "input_events": 500000,
+  "input_bytes": 264811795,
+  "output_events": 328144,
+  "output_bytes": 106068542,
+  "elapsed_ms": 21066.514,
+  "input_events_per_sec": 23734.35,
+  "input_mb_per_sec": 11.99,
+  "peak_rss_kib": 247064,
+  "peak_rss_mib": 241.27,
+  "user_cpu_ms": 64245.65,
+  "sys_cpu_ms": 3418.2
+}

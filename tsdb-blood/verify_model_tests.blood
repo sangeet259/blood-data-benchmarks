@@ -1,0 +1,238 @@
+namespace tsdb.verify_tests
+
+// Exhaustive finite-state model check via `pkg/verify` proving TSDB WAL checkpoint,
+// torn-tail recovery, and Head chunk rotation safety invariants across all reachable states,
+// plus a mutation test confirming a buggy WAL-truncation mutant is caught.
+
+const MAX_COMMITS: u8 = 6u8
+const CHUNK_CAP: u8 = 2u8
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TsdbState {
+    pub wal_min_seq: u8
+    pub wal_committed: u8
+    pub has_torn_tail: bool
+    pub head_sealed: u8
+    pub head_active: u8
+    pub durable_ckpt: u8
+    pub last_ts: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TsdbAction {
+    CommitSample
+    RotateChunk
+    StageTornTail
+    CheckpointWal
+    CrashAndReplay
+}
+
+@derive(Copy)
+priv struct TsdbModel {
+    // When `bug_truncate_uncheckpointed` is true, CheckpointWal truncates WAL ahead of
+    // durable checkpointing — used to prove `verify.breaks` catches real safety bugs!
+    pub bug_truncate_uncheckpointed: bool
+}
+
+impl verify.Named<TsdbAction> for TsdbModel {
+    fn action_name(_m: TsdbModel, a: TsdbAction) -> str {
+        match a {
+            .CommitSample => "commit_sample"
+            .RotateChunk => "rotate_chunk"
+            .StageTornTail => "stage_torn_tail"
+            .CheckpointWal => "checkpoint_wal"
+            .CrashAndReplay => "crash_and_replay"
+        }
+    }
+}
+
+impl verify.Model<TsdbState, TsdbAction> for TsdbModel {
+    fn init(_m: TsdbModel, mut out: Vec<TsdbState>) {
+        out.push(TsdbState {
+            wal_min_seq: 0u8
+            wal_committed: 0u8
+            has_torn_tail: false
+            head_sealed: 0u8
+            head_active: 0u8
+            durable_ckpt: 0u8
+            last_ts: 0u8
+        })
+    }
+
+    fn actions(_m: TsdbModel, s: TsdbState, mut out: Vec<TsdbAction>) {
+        if !s.has_torn_tail && s.wal_committed < MAX_COMMITS {
+            out.push(TsdbAction.CommitSample)
+            out.push(TsdbAction.StageTornTail)
+        }
+        if s.head_active == CHUNK_CAP {
+            out.push(TsdbAction.RotateChunk)
+        }
+        if s.head_sealed > s.durable_ckpt {
+            out.push(TsdbAction.CheckpointWal)
+        }
+        if s.wal_committed > 0u8 || s.has_torn_tail {
+            out.push(TsdbAction.CrashAndReplay)
+        }
+    }
+
+    fn step(m: TsdbModel, s: TsdbState, a: TsdbAction) -> Option<TsdbState> {
+        match a {
+            .CommitSample => {
+                // Mirrors Head.append_sample_direct: if active chunk is full, rotate first.
+                let next_sealed: u8 = if s.head_active >= CHUNK_CAP {
+                    s.head_sealed + s.head_active
+                } else {
+                    s.head_sealed
+                }
+                let next_active: u8 = if s.head_active >= CHUNK_CAP {
+                    1u8
+                } else {
+                    s.head_active + 1u8
+                }
+                .Some(TsdbState {
+                    wal_min_seq: s.wal_min_seq
+                    wal_committed: s.wal_committed + 1u8
+                    has_torn_tail: false
+                    head_sealed: next_sealed
+                    head_active: next_active
+                    durable_ckpt: s.durable_ckpt
+                    last_ts: s.last_ts + 1u8
+                })
+            }
+            .RotateChunk => {
+                .Some(TsdbState {
+                    wal_min_seq: s.wal_min_seq
+                    wal_committed: s.wal_committed
+                    has_torn_tail: s.has_torn_tail
+                    head_sealed: s.head_sealed + s.head_active
+                    head_active: 0u8
+                    durable_ckpt: s.durable_ckpt
+                    last_ts: s.last_ts
+                })
+            }
+            .StageTornTail => {
+                .Some(TsdbState {
+                    wal_min_seq: s.wal_min_seq
+                    wal_committed: s.wal_committed
+                    has_torn_tail: true
+                    head_sealed: s.head_sealed
+                    head_active: s.head_active
+                    durable_ckpt: s.durable_ckpt
+                    last_ts: s.last_ts
+                })
+            }
+            .CheckpointWal => {
+                let new_ckpt: u8 = s.head_sealed
+                let new_wal_min: u8 = if m.bug_truncate_uncheckpointed {
+                    // Deliberate bug: deletes active uncheckpointed WAL entries!
+                    s.wal_committed
+                } else {
+                    new_ckpt
+                }
+                .Some(TsdbState {
+                    wal_min_seq: new_wal_min
+                    wal_committed: s.wal_committed
+                    has_torn_tail: s.has_torn_tail
+                    head_sealed: s.head_sealed
+                    head_active: s.head_active
+                    durable_ckpt: new_ckpt
+                    last_ts: s.last_ts
+                })
+            }
+            .CrashAndReplay => {
+                // Power loss wipes volatile Head, truncates any torn WAL tail, and rebuilds Head
+                // from durable_ckpt + WAL entries [wal_min_seq..wal_committed).
+                let recovered_wal_samples: u8 = if s.wal_committed >= s.wal_min_seq {
+                    s.wal_committed - s.wal_min_seq
+                } else {
+                    0u8
+                }
+                // If wal_min_seq > durable_ckpt (bug!), samples in [durable_ckpt..wal_min_seq) are LOST!
+                let total_recovered: u8 = s.durable_ckpt + recovered_wal_samples
+                // Replayed chunks fill CHUNK_CAP per sealed chunk + remainder in active chunk.
+                let full_chunks_samples: u8 = (total_recovered / CHUNK_CAP) * CHUNK_CAP
+                let rem_active: u8 = total_recovered % CHUNK_CAP
+                // Preserve boundary: if total > 0 and rem == 0, last chunk stays open at CHUNK_CAP
+                // (or sealed at full_chunks_samples with 0 active — both satisfy invariant).
+                .Some(TsdbState {
+                    wal_min_seq: s.wal_min_seq
+                    wal_committed: s.wal_committed
+                    has_torn_tail: false
+                    head_sealed: full_chunks_samples
+                    head_active: rem_active
+                    durable_ckpt: s.durable_ckpt
+                    last_ts: total_recovered
+                })
+            }
+        }
+    }
+
+    fn check(_m: TsdbModel, s: TsdbState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: No committed sample is ever lost or duplicated across rotation & crash replay.
+        if s.head_sealed + s.head_active != s.wal_committed {
+            broken.push(verify.FailureId.invariant(
+                "tsdb_durability",
+                verify.FailureKind.Custom("head_total_diverged_from_committed"),
+            ))
+        }
+        // Invariant 2: Active chunk never exceeds chunk sample capacity.
+        if s.head_active > CHUNK_CAP {
+            broken.push(verify.FailureId.invariant(
+                "chunk_rotation",
+                verify.FailureKind.Custom("active_chunk_overflow"),
+            ))
+        }
+        // Invariant 3: Checkpointed watermark never exceeds sealed chunks.
+        if s.durable_ckpt > s.head_sealed {
+            broken.push(verify.FailureId.invariant(
+                "wal_checkpoint",
+                verify.FailureKind.Custom("checkpoint_ahead_of_sealed"),
+            ))
+        }
+        // Invariant 4: WAL retention floor covers all uncheckpointed samples.
+        if s.wal_min_seq > s.durable_ckpt {
+            broken.push(verify.FailureId.invariant(
+                "wal_checkpoint",
+                verify.FailureKind.Custom("wal_truncated_before_checkpoint"),
+            ))
+        }
+        // Invariant 5: Monotonic timestamp watermark matches committed count.
+        if s.last_ts != s.wal_committed {
+            broken.push(verify.FailureId.invariant(
+                "monotonic_ts",
+                verify.FailureKind.Custom("timestamp_watermark_mismatch"),
+            ))
+        }
+    }
+}
+
+test "verify exhaustive model check proves wal checkpoint and chunk rotation invariants" {
+    let sp = verify.spec<TsdbModel, TsdbState, TsdbAction>(TsdbModel {
+        bug_truncate_uncheckpointed: false
+    })
+    let space = sp.explore(verify.ExploreOptions {
+        name: "tsdb_wal_checkpoint_rotation"
+        max_states: .Some(50_000u64)
+        deadlock: false
+    })
+    assert space.is_exhausted()
+    assert space.states_len() > 20u64
+
+    // Mutation check: prove the model check actually catches premature WAL truncation!
+    let buggy_sp = verify.spec<TsdbModel, TsdbState, TsdbAction>(TsdbModel {
+        bug_truncate_uncheckpointed: true
+    })
+    let buggy = buggy_sp.try_explore(verify.ExploreOptions {
+        name: "tsdb_wal_buggy_mutant"
+        max_states: .Some(50_000u64)
+        deadlock: false
+    })
+    verify.breaks(
+        "premature_wal_truncation",
+        buggy.verdict,
+        verify.BreakOptions {
+            op: .Some("wal_checkpoint")
+            kind: .Some(verify.FailureKind.Custom("wal_truncated_before_checkpoint"))
+        },
+    ).assert_caught()
+}

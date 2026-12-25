@@ -1,0 +1,13 @@
+{
+  "addr": "127.0.0.1:9092",
+  "topic": "sat16-blood_rel_pagecache",
+  "total_records": 456016,
+  "total_wire_mb": 231.71522617340088,
+  "elapsed_ms": 398.432,
+  "throughput_msg_s": 1144525.1163837672,
+  "throughput_mb_s": 581.5670858127842,
+  "fetch_calls": 232,
+  "p50_us": 407.987,
+  "p99_us": 1050.461,
+  "p999_us": 1123.322
+}

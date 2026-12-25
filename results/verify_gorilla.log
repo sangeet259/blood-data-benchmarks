@@ -1,0 +1,2 @@
+exported 202 GXOR0001 chunks to /home/antigravity/blood-bench/verify-report/gxor_full_100k.bin
+PASS: verified 202 Gorilla XOR chunks (12136 samples) bit-for-bit with upstream chunkenc.FromData

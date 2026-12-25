@@ -1,0 +1,938 @@
+namespace tsdb.head
+
+// Ultra-compact Prometheus TSDB Head Block using a cache-line-aligned 64B `HotSeries`
+// (1 cache line per sample append instead of 11), `@derive(std.SoA)` cold metadata & sealed
+// chunks, flat symbol-interned labels, contiguous sealed-chunk arena, batched zero-alloc
+// Appender, segmented CRC32C (+ optional Snappy) WAL, dense-array streaming cold replay,
+// and SIMD-indexed range aggregation queries.
+
+pub const NONE_U32: u32 = 0xFFFF_FFFFu32
+pub const SERIES_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95u64
+pub const DENSE_REF_LIMIT: u64 = 16_777_216u64
+
+/// 64-byte single-cache-line hot per-series append & active-chunk state.
+/// Every steady-state sample append touches only this single cache line + chunk bytes!
+pub struct HotSeries {
+    pub last_t: i64
+    pub last_v_bits: u64
+    pub last_t_delta: u64
+    pub first_sealed: u32
+    pub total_samples: u32
+    pub num_samples: u16
+    pub leading: u8
+    pub trailing: u8
+    pub bit_free: u8
+    pub chunk: std.bytes.Bytes
+}
+
+/// Cold per-series metadata stored in `@derive(std.SoA)` columns (never touched on steady appends).
+@derive(Copy, Eq, std.SoA)
+pub struct SeriesColdMeta {
+    pub lbl_off: u32
+    pub lbl_len: u16
+    pub lbl_hash: u64
+    pub head_min_t: i64
+    pub last_sealed: u32
+}
+
+/// Columnar sealed-chunk descriptor stored in `SealedChunk.SoA`; raw Gorilla bytes live
+/// contiguously in `Head.sealed_bytes` with zero per-chunk heap allocation.
+@derive(Copy, Eq, std.SoA)
+pub struct SealedChunk {
+    pub min_t: i64
+    pub max_t: i64
+    pub byte_off: u32
+    pub byte_len: u32
+    pub next_chunk: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum AggKind {
+    Sum
+    Avg
+    Min
+    Max
+    Count
+    RateRaw
+    RatePromQL
+}
+
+@derive(Copy, Show)
+pub struct SeriesAggResult {
+    pub series_ref: u32
+    pub value: f64
+    pub sample_count: u64
+}
+
+/// Aggregate result across all matched series for one canonical Prometheus benchmark query.
+@derive(Show)
+pub struct SuiteQueryStats {
+    pub matched_series: u64
+    pub total_samples: u64
+    pub sum: f64
+    pub avg: f64
+    pub min_v: f64
+    pub max_v: f64
+    pub sum_rate: f64
+}
+
+@derive(Copy, Show)
+pub struct HeadStats {
+    pub num_series: u64
+    pub num_sealed_chunks: u64
+    pub sealed_bytes_len: u64
+    pub total_samples: u64
+    pub num_symbols: u64
+}
+
+pub struct Head {
+    pub syms: tsdb.index.SymTable
+    pub postings: tsdb.index.Postings
+    pub all_labels: Vec<u64>
+    pub hot: Vec<HotSeries>
+    pub cold: SeriesColdMeta.SoA
+    pub sealed_meta: SealedChunk.SoA
+    pub sealed_bytes: std.bytes.Bytes
+    pub series_table: Vec<u32>
+    pub series_mask: u64
+    pub samples_per_chunk: u16
+    pub total_samples: u64
+    pub pair_scratch: Vec<u64>
+}
+
+pub fn Head.with_capacity(est_series: u64, samples_per_chunk: u16) -> Head {
+    let cap: u64 = 64u64
+    let want: u64 = est_series * 2u64
+    while cap < want {
+        cap = cap * 2u64
+    }
+    let spc: u16 = if samples_per_chunk < 2u16 { tsdb.xor.DEFAULT_SAMPLES_PER_CHUNK } else { samples_per_chunk }
+    Head {
+        syms: tsdb.index.SymTable.with_capacity(if est_series > 1024u64 { est_series } else { 512u64 })
+        postings: tsdb.index.Postings.with_capacity(if est_series > 1024u64 { est_series } else { 1024u64 })
+        all_labels: Vec.with_capacity(est_series * 8u64)
+        hot: Vec.with_capacity(est_series)
+        cold: SeriesColdMeta.SoA.with_capacity(est_series)
+        sealed_meta: SealedChunk.SoA.with_capacity(if est_series >= 16u64 { est_series / 16u64 } else { 16u64 })
+        sealed_bytes: std.bytes.Bytes.with_capacity(est_series * 8u64)
+        series_table: Vec.filled(cap, NONE_U32)
+        series_mask: cap - 1u64
+        samples_per_chunk: spc
+        total_samples: 0u64
+        pair_scratch: Vec.with_capacity(16u64)
+    }
+}
+
+pub fn Head.new() -> Head {
+    Head.with_capacity(1024u64, tsdb.xor.DEFAULT_SAMPLES_PER_CHUNK)
+}
+
+pub fn Head.stats(h: Head) -> HeadStats {
+    HeadStats {
+        num_series: h.hot.len()
+        num_sealed_chunks: h.sealed_meta.len()
+        sealed_bytes_len: h.sealed_bytes.len()
+        total_samples: h.total_samples
+        num_symbols: h.syms.len()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_pairs(pairs: [u64]) -> u64 {
+    let h: u64 = SERIES_HASH_SEED ^ (pairs.len() * 0x9e37_79b9_7f4a_7c15u64)
+    let i: u64 = 0u64
+    let n: u64 = pairs.len()
+    while i < n {
+        let x: u64 = pairs[i] ^ (pairs[i] >> 30u64)
+        x = x * 0xbf58_476d_1ce4_e5b9u64
+        h = (h ^ x) * 0x94d0_49bb_1331_11ebu64
+        h = h ^ (h >> 27u64)
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn pairs_equal(a: [u64], b: [u64]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn series_table_rehash(mut h: Head, new_cap: u64) {
+    let ntable: Vec<u32> = Vec.filled(new_cap, NONE_U32)
+    let nmask: u64 = new_cap - 1u64
+    let cv = h.cold.view_of()
+    let n: u64 = h.cold.len()
+    let i: u64 = 0u64
+    while i < n {
+        let slot: u64 = cv.lbl_hash[i] & nmask
+        while ntable[slot] != NONE_U32 {
+            slot = (slot + 1u64) & nmask
+        }
+        ntable[slot] = i.to_u32()
+        i += 1u64
+    }
+    h.series_table = move ntable
+    h.series_mask = nmask
+}
+
+/// Inserts or finds a series from already-canonicalized packed `(name_id, val_id)` label pairs.
+/// Returns `(series_ref, created)`.
+@overflow(wrap)
+pub fn Head.get_or_create_series_pairs(mut h: Head, pairs: [u64]) -> (u32, bool) {
+    let cur_n: u64 = h.hot.len()
+    if (cur_n + 1u64) * 10u64 >= h.series_table.len() * 7u64 {
+        series_table_rehash(mut h, h.series_table.len() * 2u64)
+    }
+    let shash: u64 = hash_pairs(pairs)
+    let mask: u64 = h.series_mask
+    let slot: u64 = shash & mask
+    let plen: u64 = pairs.len()
+
+    let found_ref: u32 = NONE_U32
+    let insert_slot: u64 = slot
+    {
+        let cv = h.cold.view_of()
+        let all_lbl: [u64] = h.all_labels.view_of()
+        let probe: u64 = slot
+        loop {
+            let sref: u32 = h.series_table[probe]
+            if sref == NONE_U32 {
+                insert_slot = probe
+                break
+            }
+            let idx: u64 = sref.to_u64()
+            if cv.lbl_hash[idx] == shash && cv.lbl_len[idx].to_u64() == plen {
+                let off: u64 = cv.lbl_off[idx].to_u64()
+                if pairs_equal(all_lbl[off..(off + plen)], pairs) {
+                    found_ref = sref
+                    break
+                }
+            }
+            probe = (probe + 1u64) & mask
+        }
+    }
+
+    if found_ref != NONE_U32 {
+        return (found_ref, false)
+    }
+
+    let new_ref: u32 = cur_n.to_u32()
+    let lbl_off: u32 = h.all_labels.len().to_u32()
+    let pi: u64 = 0u64
+    while pi < plen {
+        h.all_labels.push(pairs[pi])
+        pi += 1u64
+    }
+
+    let chunk_buf = std.bytes.Bytes.with_capacity(64u64)
+    tsdb.xor.init_chunk_buf(mut chunk_buf)
+    h.hot.push(HotSeries {
+        last_t: -9223372036854775807i64 - 1i64
+        last_v_bits: 0u64
+        last_t_delta: 0u64
+        first_sealed: NONE_U32
+        total_samples: 0u32
+        num_samples: 0u16
+        leading: 0xffu8
+        trailing: 0u8
+        bit_free: 0u8
+        chunk: move chunk_buf
+    })
+    h.cold.push(SeriesColdMeta {
+        lbl_off: lbl_off
+        lbl_len: plen.to_u16()
+        lbl_hash: shash
+        head_min_t: 0i64
+        last_sealed: NONE_U32
+    })
+    h.series_table[insert_slot] = new_ref
+    h.postings.add_series(new_ref, pairs)
+    (new_ref, true)
+}
+
+@overflow(wrap)
+priv fn sort_pairs_by_name(syms: tsdb.index.SymTable, mut pairs: Vec<u64>) {
+    let n: u64 = pairs.len()
+    let k: u64 = 1u64
+    while k < n {
+        let key_pair: u64 = pairs[k]
+        let key_nb: [u8] = syms.get_bytes(tsdb.index.pair_name_id(key_pair))
+        let j: u64 = k
+        while j > 0u64 {
+            let prev_pair: u64 = pairs[j - 1u64]
+            let prev_nb: [u8] = syms.get_bytes(tsdb.index.pair_name_id(prev_pair))
+            if std.bytes.cmp(prev_nb, key_nb) is .Greater {
+                pairs[j] = prev_pair
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        pairs[j] = key_pair
+        k += 1u64
+    }
+}
+
+/// Interns `(names[i], values[i])`, canonicalizes by label name bytes, and returns `(series_ref, created)`.
+@overflow(wrap)
+pub fn Head.get_or_create_series(mut h: Head, names: [str], values: [str]) -> (u32, bool) {
+    let n: u64 = names.len()
+    let pairs_local: Vec<u64> = std.mem.take(mut h.pair_scratch)
+    pairs_local.clear()
+    let i: u64 = 0u64
+    while i < n {
+        let nid: u32 = h.syms.intern_bytes(names[i])
+        let vid: u32 = h.syms.intern_bytes(values[i])
+        pairs_local.push(tsdb.index.pack_pair(nid, vid))
+        i += 1u64
+    }
+    sort_pairs_by_name(h.syms, mut pairs_local)
+    let res = h.get_or_create_series_pairs(pairs_local.view_of())
+    h.pair_scratch = move pairs_local
+    res
+}
+
+/// Zero-string-allocation series registration directly from binary wire slices of
+/// `nlbl` repeated `(u16 name_len, name_bytes, u16 val_len, val_bytes)` pairs.
+@overflow(wrap)
+pub fn Head.get_or_create_series_binary(
+    mut h: Head,
+    raw: [u8],
+    nlbl: u64,
+    already_sorted: bool,
+    mut pos: u64,
+) -> Option<(u32, bool)> {
+    let nbytes: u64 = raw.len()
+    let pairs_local: Vec<u64> = std.mem.take(mut h.pair_scratch)
+    pairs_local.clear()
+    let i: u64 = 0u64
+    while i < nlbl {
+        if pos + 2u64 > nbytes {
+            h.pair_scratch = move pairs_local
+            return .None
+        }
+        let nlen: u64 = std.bytes.load_u16_le(raw, pos).to_u64()
+        pos += 2u64
+        if pos + nlen + 2u64 > nbytes {
+            h.pair_scratch = move pairs_local
+            return .None
+        }
+        let nid: u32 = h.syms.intern_bytes(raw[pos..(pos + nlen)])
+        pos += nlen
+        let vlen: u64 = std.bytes.load_u16_le(raw, pos).to_u64()
+        pos += 2u64
+        if pos + vlen > nbytes {
+            h.pair_scratch = move pairs_local
+            return .None
+        }
+        let vid: u32 = h.syms.intern_bytes(raw[pos..(pos + vlen)])
+        pos += vlen
+        pairs_local.push(tsdb.index.pack_pair(nid, vid))
+        i += 1u64
+    }
+    if !already_sorted {
+        sort_pairs_by_name(h.syms, mut pairs_local)
+    }
+    let res = h.get_or_create_series_pairs(pairs_local.view_of())
+    h.pair_scratch = move pairs_local
+    .Some(res)
+}
+
+/// Seals the active chunk of `series_ref` into the flat `sealed_bytes` arena and resets the
+/// active chunk buffer (retaining capacity to avoid reallocations).
+@cold
+@overflow(wrap)
+priv fn seal_active_chunk(mut h: Head, idx: u64) {
+    let byte_off: u32 = h.sealed_bytes.len().to_u32()
+    let active_view: [u8] = h.hot[idx].chunk.view_of()
+    let byte_len: u32 = active_view.len().to_u32()
+    h.sealed_bytes.push_bytes(active_view)
+    tsdb.xor.init_chunk_buf(mut h.hot[idx].chunk)
+
+    let sealed_idx: u32 = h.sealed_meta.len().to_u32()
+    let cv = h.cold.view_of_mut()
+    let min_t: i64 = cv.head_min_t[idx]
+    let max_t: i64 = h.hot[idx].last_t
+    let prev_last: u32 = cv.last_sealed[idx]
+
+    h.sealed_meta.push(SealedChunk {
+        min_t: min_t
+        max_t: max_t
+        byte_off: byte_off
+        byte_len: byte_len
+        next_chunk: NONE_U32
+    })
+
+    if prev_last == NONE_U32 {
+        h.hot[idx].first_sealed = sealed_idx
+    } else {
+        let smv = h.sealed_meta.view_of_mut()
+        smv.next_chunk[prev_last.to_u64()] = sealed_idx
+    }
+    cv.last_sealed[idx] = sealed_idx
+    h.hot[idx].leading = 0xffu8
+    h.hot[idx].trailing = 0u8
+    h.hot[idx].bit_free = 0u8
+    h.hot[idx].num_samples = 0u16
+    h.hot[idx].last_t_delta = 0u64
+}
+
+/// Directly appends one `(t, v)` sample into `series_ref`'s active Gorilla XOR chunk
+/// (touching a single 64B `HotSeries` cache line on the steady-state path!).
+/// Returns `true` if appended, `false` if rejected (out-of-order / duplicate timestamp or bad ref).
+@inline
+@overflow(wrap)
+pub fn Head.append_sample_direct(mut h: Head, series_ref: u32, t: i64, v: f64) -> bool {
+    let idx: u64 = series_ref.to_u64()
+    if idx >= h.hot.len() { return false }
+
+    let total: u32 = h.hot[idx].total_samples
+    if total > 0u32 && t <= h.hot[idx].last_t {
+        return false
+    }
+    if h.hot[idx].num_samples >= h.samples_per_chunk {
+        seal_active_chunk(mut h, idx)
+    }
+
+    let num: u16 = h.hot[idx].num_samples
+    if num == 0u16 {
+        let cv = h.cold.view_of_mut()
+        cv.head_min_t[idx] = t
+    }
+    let st = tsdb.xor.XorState {
+        last_t: h.hot[idx].last_t
+        last_v_bits: h.hot[idx].last_v_bits
+        last_t_delta: h.hot[idx].last_t_delta
+        leading: h.hot[idx].leading
+        trailing: h.hot[idx].trailing
+        bit_free: h.hot[idx].bit_free
+        num_samples: num
+    }
+    tsdb.xor.append_sample(mut h.hot[idx].chunk, mut st, t, v)
+    h.hot[idx].last_t = st.last_t
+    h.hot[idx].last_v_bits = st.last_v_bits
+    h.hot[idx].last_t_delta = st.last_t_delta
+    h.hot[idx].leading = st.leading
+    h.hot[idx].trailing = st.trailing
+    h.hot[idx].bit_free = st.bit_free
+    h.hot[idx].num_samples = st.num_samples
+    h.hot[idx].total_samples = total + 1u32
+    h.total_samples += 1u64
+    true
+}
+
+/// Reusable batched Appender (zero steady-state allocations across commits).
+pub struct HeadAppender {
+    pub pending_new_series: Vec<u32>
+    pub pending_new_wal_refs: Vec<u32>
+    pub pending_samples: tsdb.wal.WalSample.SoA
+    pub payload_buf: std.bytes.Bytes
+    pub wal_buf: std.bytes.Bytes
+    pub comp_scratch: snappy.CompressScratch
+    pub comp_buf: Vec<u8>
+}
+
+pub fn HeadAppender.with_capacity(batch_cap: u64) -> HeadAppender {
+    HeadAppender {
+        pending_new_series: Vec.with_capacity(256u64)
+        pending_new_wal_refs: Vec.with_capacity(256u64)
+        pending_samples: tsdb.wal.WalSample.SoA.with_capacity(batch_cap)
+        payload_buf: std.bytes.Bytes.with_capacity(batch_cap * 16u64 + 4096u64)
+        wal_buf: std.bytes.Bytes.with_capacity(batch_cap * 16u64 + 4096u64)
+        comp_scratch: snappy.CompressScratch.new()
+        comp_buf: Vec.with_capacity(batch_cap * 16u64 + 4096u64)
+    }
+}
+
+pub fn HeadAppender.new() -> HeadAppender {
+    HeadAppender.with_capacity(4096u64)
+}
+
+@inline
+pub fn HeadAppender.mark_new_series(mut app: HeadAppender, series_ref: u32) {
+    app.pending_new_series.push(series_ref)
+    app.pending_new_wal_refs.push(series_ref)
+}
+
+@inline
+pub fn HeadAppender.mark_new_series_with_wal_ref(mut app: HeadAppender, local_ref: u32, wal_ref: u32) {
+    app.pending_new_series.push(local_ref)
+    app.pending_new_wal_refs.push(wal_ref)
+}
+
+@inline
+pub fn HeadAppender.append(mut app: HeadAppender, series_ref: u32, ts: i64, val: f64) {
+    app.pending_samples.push(tsdb.wal.WalSample {
+        series_ref: series_ref
+        ts: ts
+        val: val
+    })
+}
+
+pub fn HeadAppender.rollback(mut app: HeadAppender) {
+    app.pending_new_series.clear()
+    app.pending_new_wal_refs.clear()
+    app.pending_samples.clear()
+    app.payload_buf.clear()
+    app.wal_buf.clear()
+}
+
+/// Encodes `app`'s pending new series & sample batches into `app.wal_buf` (with optional Snappy + CRC32C).
+@overflow(wrap)
+pub fn encode_app_wal_frames(
+    h: Head,
+    mut app: HeadAppender,
+    comp: tsdb.wal.WalCompression,
+    sample_wal_refs: [u32],
+) {
+    app.wal_buf.clear()
+    let n_new: u64 = app.pending_new_series.len()
+    if n_new > 0u64 {
+        app.payload_buf.clear()
+        app.payload_buf.push_u32_le(n_new.to_u32())
+        let cv = h.cold.view_of()
+        let all_lbl: [u64] = h.all_labels.view_of()
+        let i: u64 = 0u64
+        while i < n_new {
+            let local_ref: u32 = app.pending_new_series[i]
+            let wal_ref: u32 = app.pending_new_wal_refs[i]
+            let idx: u64 = local_ref.to_u64()
+            let off: u64 = cv.lbl_off[idx].to_u64()
+            let ln: u64 = cv.lbl_len[idx].to_u64()
+            tsdb.wal.push_series_record_entry(mut app.payload_buf, wal_ref, h.syms, all_lbl[off..(off + ln)])
+            i += 1u64
+        }
+        tsdb.wal.append_framed_record(
+            tsdb.wal.REC_SERIES,
+            app.payload_buf.view_of(),
+            comp,
+            mut app.comp_scratch,
+            mut app.comp_buf,
+            mut app.wal_buf,
+        )
+    }
+
+    let n_samp: u64 = app.pending_samples.len()
+    if n_samp > 0u64 {
+        let pv = app.pending_samples.view_of()
+        let refs_slice: [u32] = if sample_wal_refs.len() == n_samp { sample_wal_refs } else { pv.series_ref }
+        match comp {
+            .None => {
+                tsdb.wal.encode_samples_frame(refs_slice, pv.ts, pv.val, mut app.wal_buf)
+            }
+            .Snappy => {
+                app.payload_buf.clear()
+                tsdb.wal.encode_samples_payload(refs_slice, pv.ts, pv.val, mut app.payload_buf)
+                tsdb.wal.append_framed_record(
+                    tsdb.wal.REC_SAMPLES,
+                    app.payload_buf.view_of(),
+                    comp,
+                    mut app.comp_scratch,
+                    mut app.comp_buf,
+                    mut app.wal_buf,
+                )
+            }
+        }
+    }
+}
+
+/// Commits all buffered samples directly into `h` without WAL persistence.
+@overflow(wrap)
+pub fn commit_mem(mut h: Head, mut app: HeadAppender) -> u64 {
+    let applied: u64 = 0u64
+    let pv = app.pending_samples.view_of()
+    let n: u64 = app.pending_samples.len()
+    let i: u64 = 0u64
+    while i < n {
+        if h.append_sample_direct(pv.series_ref[i], pv.ts[i], pv.val[i]) {
+            applied += 1u64
+        }
+        i += 1u64
+    }
+    app.pending_new_series.clear()
+    app.pending_new_wal_refs.clear()
+    app.pending_samples.clear()
+    applied
+}
+
+/// Commits all buffered series & samples durably to `wal` FIRST, then applies them to `h`.
+@overflow(wrap)
+pub fn commit_with_wal(
+    mut h: Head,
+    mut wal: tsdb.wal.Wal,
+    mut app: HeadAppender,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let empty_refs: [u32; 0] = []
+    encode_app_wal_frames(h, mut app, wal.cfg.compression, empty_refs)
+    if app.wal_buf.len() > 0u64 {
+        wal.append_raw(app.wal_buf.view_of())?
+    }
+    commit_mem(mut h, mut app)
+}
+
+/// Thread-safe commit against a shared `Mutex<Wal>`: encodes WAL frames (+ Snappy + CRC32C)
+/// outside the lock in parallel, acquires `wal_mu` solely for `wal.append_raw`, then encodes
+/// Gorilla XOR chunks into the worker's local Head shard outside the lock.
+@overflow(wrap)
+pub fn commit_with_wal_mutex(
+    mut h: Head,
+    wal_mu: view std.sync.Mutex<tsdb.wal.Wal>,
+    comp: tsdb.wal.WalCompression,
+    mut app: HeadAppender,
+    sample_wal_refs: [u32],
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    encode_app_wal_frames(h, mut app, comp, sample_wal_refs)
+    if app.wal_buf.len() > 0u64 {
+        let raw_frame: [u8] = app.wal_buf.view_of()
+        let wr = wal_mu.with { mut w =>
+            try w.append_raw(raw_frame)
+        }
+        if wr is .Err(e) { fail e }
+    }
+    commit_mem(mut h, mut app)
+}
+
+/// Dense `wal_ref -> head_ref` table (O(1) array load for dense refs, zero hash lookups during replay!).
+priv struct ReplayRefMap {
+    pub dense: Vec<u32>
+    pub sparse: tsdb.index.U64Map
+    pub has_sparse: bool
+}
+
+priv fn ReplayRefMap.with_capacity(est: u64) -> ReplayRefMap {
+    ReplayRefMap {
+        dense: Vec.with_capacity(est)
+        sparse: tsdb.index.U64Map.with_capacity(64u64)
+        has_sparse: false
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ReplayRefMap.set(mut m: ReplayRefMap, wal_ref: u32, head_ref: u32) {
+    let w: u64 = wal_ref.to_u64()
+    if w < DENSE_REF_LIMIT {
+        if w >= m.dense.len() {
+            let need: u64 = w + 1u64
+            let cur: u64 = m.dense.len()
+            if need > m.dense.cap() {
+                let target: u64 = if cur * 2u64 > need { cur * 2u64 } else { need }
+                m.dense.reserve(target - cur)
+            }
+            while m.dense.len() < need {
+                m.dense.push(NONE_U32)
+            }
+        }
+        m.dense[w] = head_ref
+    } else {
+        m.has_sparse = true
+        m.sparse.insert(w, head_ref)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ReplayRefMap.get(m: ReplayRefMap, wal_ref: u32) -> u32 {
+    let w: u64 = wal_ref.to_u64()
+    if w < m.dense.len() {
+        return m.dense[w]
+    }
+    if m.has_sparse {
+        if m.sparse.get(w) is .Some(hr) { return hr }
+    }
+    NONE_U32
+}
+
+/// Streaming zero-intermediate-buffer decoder for `REC_SERIES` payloads directly into `Head`.
+@overflow(wrap)
+priv fn replay_series_payload_direct(
+    payload: [u8],
+    mut head: Head,
+    mut ref_map: ReplayRefMap,
+) -> Option<u64> {
+    let nbytes: u64 = payload.len()
+    if nbytes < 4u64 { return .None }
+    let count: u64 = std.bytes.load_u32_le(payload, 0u64).to_u64()
+    let pos: u64 = 4u64
+    let i: u64 = 0u64
+    while i < count {
+        if pos + 6u64 > nbytes { return .None }
+        let wal_ref: u32 = std.bytes.load_u32_le(payload, pos)
+        let nlbl: u64 = std.bytes.load_u16_le(payload, pos + 4u64).to_u64()
+        pos += 6u64
+        if head.get_or_create_series_binary(payload, nlbl, true, mut pos) is .Some((href, _)) {
+            ref_map.set(wal_ref, href)
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    if pos == nbytes { .Some(count) } else { .None }
+}
+
+/// Streaming zero-intermediate-buffer decoder for `REC_SAMPLES` payloads directly into `Head`,
+/// using O(1) dense `ReplayRefMap` lookups.
+@inline(never)
+@overflow(wrap)
+priv fn replay_samples_payload_direct(
+    payload: [u8],
+    mut head: Head,
+    ref_map: ReplayRefMap,
+) -> Option<u64> {
+    let nbytes: u64 = payload.len()
+    if nbytes < 4u64 { return .None }
+    let count: u64 = std.bytes.load_u32_le(payload, 0u64).to_u64()
+    if count == 0u64 { return .Some(0u64) }
+    if nbytes < 24u64 { return .None }
+
+    let prev_ref: u32 = std.bytes.load_u32_le(payload, 4u64)
+    let prev_ts: i64 = std.bytes.load_i64_le(payload, 8u64)
+    let v0_bits: u64 = std.bytes.load_u64_le(payload, 16u64)
+    let href0: u32 = ref_map.get(prev_ref)
+    if href0 != NONE_U32 {
+        let _ = head.append_sample_direct(href0, prev_ts, std.f64.from_bits(v0_bits))
+    }
+
+    let pos: u64 = 24u64
+    let i: u64 = 1u64
+    while i < count {
+        let opt_dr = tsdb.wal.read_zigzag_i64(payload, mut pos)
+        let dr: i64 = if opt_dr is .Some(x) { x } else { return .None }
+        let opt_dt = tsdb.wal.read_zigzag_i64(payload, mut pos)
+        let dt: i64 = if opt_dt is .Some(x) { x } else { return .None }
+        if pos + 8u64 > nbytes { return .None }
+        let v_bits: u64 = std.bytes.load_u64_le(payload, pos)
+        pos += 8u64
+        let r: u32 = (prev_ref.to_i64() + dr).to_u32()
+        let t: i64 = prev_ts + dt
+        let href: u32 = ref_map.get(r)
+        if href != NONE_U32 {
+            let _ = head.append_sample_direct(href, t, std.f64.from_bits(v_bits))
+        }
+        prev_ref = r
+        prev_ts = t
+        i += 1u64
+    }
+    if pos == nbytes { .Some(count) } else { .None }
+}
+
+/// Opens a Head + WAL at `wal_dir`, streaming all committed WAL records directly into `Head`
+/// via a 256 KiB sliding read buffer and O(1) dense ref map (truncating any torn tail cleanly).
+pub fn open_and_replay(
+    wal_dir: str,
+    cfg: tsdb.wal.WalConfig,
+    est_series: u64,
+    samples_per_chunk: u16,
+) -> (Head, tsdb.wal.Wal, tsdb.wal.ReplayStats) needs { std.sys.Fs } fails { std.sys.IoError, tsdb.wal.WalError } {
+    let head = Head.with_capacity(est_series, samples_per_chunk)
+    let ref_map = ReplayRefMap.with_capacity(if est_series > 64u64 { est_series } else { 64u64 })
+
+    let stats = tsdb.wal.replay_wal_stream(wal_dir, cfg.sync, { (base_type: u8, payload: [u8]) -> Option<u64> =>
+        if base_type == tsdb.wal.REC_SERIES {
+            replay_series_payload_direct(payload, mut head, mut ref_map)
+        } else {
+            replay_samples_payload_direct(payload, mut head, ref_map)
+        }
+    })?
+
+    let wal = tsdb.wal.Wal.open(wal_dir, cfg)?
+    (move head, move wal, stats)
+}
+
+/// Evaluates `kind` on one series `series_ref` over `[mint, maxt]` (inclusive) by streaming
+/// through overlapping sealed chunks and the active chunk with zero intermediate sample allocations.
+@inline
+@overflow(wrap)
+pub fn eval_series_range(
+    h: Head,
+    series_ref: u32,
+    mint: i64,
+    maxt: i64,
+    kind: AggKind,
+) -> Option<SeriesAggResult> {
+    let idx: u64 = series_ref.to_u64()
+    if idx >= h.hot.len() { return .None }
+    let acc = tsdb.xor.SeriesAggAcc.empty()
+    let need_rate: bool = kind is .RateRaw | .RatePromQL
+
+    let cid: u32 = h.hot[idx].first_sealed
+    if cid != NONE_U32 {
+        let smv = h.sealed_meta.view_of()
+        let sealed_raw: [u8] = h.sealed_bytes.view_of()
+        while cid != NONE_U32 {
+            let cidx: u64 = cid.to_u64()
+            let cmin: i64 = smv.min_t[cidx]
+            let cmax: i64 = smv.max_t[cidx]
+            if cmin > maxt { break }
+            if cmax >= mint {
+                let off: u64 = smv.byte_off[cidx].to_u64()
+                let ln: u64 = smv.byte_len[cidx].to_u64()
+                tsdb.xor.scan_chunk_range_mode(sealed_raw[off..(off + ln)], mint, maxt, need_rate, mut acc)
+            }
+            cid = smv.next_chunk[cidx]
+        }
+    }
+
+    if h.hot[idx].num_samples > 0u16 {
+        let amax: i64 = h.hot[idx].last_t
+        if amax >= mint {
+            let cv = h.cold.view_of()
+            if cv.head_min_t[idx] <= maxt {
+                tsdb.xor.scan_chunk_range_mode(h.hot[idx].chunk.view_of(), mint, maxt, need_rate, mut acc)
+            }
+        }
+    }
+
+    if acc.count == 0u64 { return .None }
+    match kind {
+        .Sum => .Some(SeriesAggResult { series_ref: series_ref, value: acc.sum, sample_count: acc.count })
+        .Avg => .Some(SeriesAggResult { series_ref: series_ref, value: acc.sum / acc.count.to_f64(), sample_count: acc.count })
+        .Min => .Some(SeriesAggResult { series_ref: series_ref, value: acc.min_v, sample_count: acc.count })
+        .Max => .Some(SeriesAggResult { series_ref: series_ref, value: acc.max_v, sample_count: acc.count })
+        .Count => .Some(SeriesAggResult { series_ref: series_ref, value: acc.count.to_f64(), sample_count: acc.count })
+        .RateRaw => {
+            if acc.rate_raw() is .Some(r) {
+                .Some(SeriesAggResult { series_ref: series_ref, value: r, sample_count: acc.count })
+            } else {
+                .None
+            }
+        }
+        .RatePromQL => {
+            if acc.rate_promql(mint, maxt) is .Some(r) {
+                .Some(SeriesAggResult { series_ref: series_ref, value: r, sample_count: acc.count })
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Runs a range aggregation query matching `matchers` over `[mint, maxt]`.
+pub fn query_range(
+    h: Head,
+    matchers: [tsdb.index.Matcher],
+    mint: i64,
+    maxt: i64,
+    kind: AggKind,
+) -> Vec<SeriesAggResult> {
+    let matched = tsdb.index.select_series(h.syms, h.postings, h.hot.len(), matchers)
+    let out: Vec<SeriesAggResult> = Vec.with_capacity(matched.len())
+    let i: u64 = 0u64
+    let n: u64 = matched.len()
+    while i < n {
+        if eval_series_range(h, matched[i], mint, maxt, kind) is .Some(r) {
+            out.push(r)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Evaluates one canonical benchmark query matching `DATASET_SPEC.md` (`matched_series`,
+/// `total_samples`, `sum`, `avg`, `min`, `max`, `sum_rate`) in a single zero-allocation pass.
+@overflow(wrap)
+pub fn query_suite_stats(
+    h: Head,
+    matchers: [tsdb.index.Matcher],
+    mint: i64,
+    maxt: i64,
+    compute_rate: bool,
+) -> SuiteQueryStats {
+    let matched = tsdb.index.select_series(h.syms, h.postings, h.hot.len(), matchers)
+    let matched_series: u64 = 0u64
+    let total_samples: u64 = 0u64
+    let sum: f64 = 0.0
+    let min_v: f64 = std.f64.INFINITY
+    let max_v: f64 = std.f64.NEG_INFINITY
+    let sum_rate: f64 = 0.0
+
+    let cv = h.cold.view_of()
+    let has_sealed_any: bool = h.sealed_meta.len() > 0u64
+    let smv = h.sealed_meta.view_of()
+    let sealed_raw: [u8] = h.sealed_bytes.view_of()
+
+    let mi: u64 = 0u64
+    let nm: u64 = matched.len()
+    while mi < nm {
+        let idx: u64 = matched[mi].to_u64()
+        let acc = tsdb.xor.SeriesAggAcc.empty()
+
+        if has_sealed_any {
+            let cid: u32 = h.hot[idx].first_sealed
+            while cid != NONE_U32 {
+                let cidx: u64 = cid.to_u64()
+                let cmin: i64 = smv.min_t[cidx]
+                let cmax: i64 = smv.max_t[cidx]
+                if cmin > maxt { break }
+                if cmax >= mint {
+                    let off: u64 = smv.byte_off[cidx].to_u64()
+                    let ln: u64 = smv.byte_len[cidx].to_u64()
+                    tsdb.xor.scan_chunk_range_mode(sealed_raw[off..(off + ln)], mint, maxt, compute_rate, mut acc)
+                }
+                cid = smv.next_chunk[cidx]
+            }
+        }
+
+        if h.hot[idx].num_samples > 0u16 && h.hot[idx].last_t >= mint && cv.head_min_t[idx] <= maxt {
+            tsdb.xor.scan_chunk_range_mode(h.hot[idx].chunk.view_of(), mint, maxt, compute_rate, mut acc)
+        }
+
+        if acc.count > 0u64 {
+            matched_series += 1u64
+            total_samples += acc.count
+            sum += acc.sum
+            if acc.min_v < min_v { min_v = acc.min_v }
+            if acc.max_v > max_v { max_v = acc.max_v }
+            if compute_rate {
+                if acc.rate_raw() is .Some(r) {
+                    sum_rate += r
+                }
+            }
+        }
+        mi += 1u64
+    }
+
+    let avg: f64 = if total_samples > 0u64 { sum / total_samples.to_f64() } else { 0.0 }
+    let final_min: f64 = if total_samples > 0u64 { min_v } else { 0.0 }
+    let final_max: f64 = if total_samples > 0u64 { max_v } else { 0.0 }
+    SuiteQueryStats {
+        matched_series: matched_series
+        total_samples: total_samples
+        sum: sum
+        avg: avg
+        min_v: final_min
+        max_v: final_max
+        sum_rate: sum_rate
+    }
+}
+
+/// Exports copies of every raw Gorilla `EncXOR` chunk (sealed in order, then active if non-empty)
+/// for `series_ref` — used for bit-exact external verification against upstream Go `chunkenc.FromData`.
+pub fn Head.copy_series_chunks(h: Head, series_ref: u32) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let idx: u64 = series_ref.to_u64()
+    if idx >= h.hot.len() { return out }
+    let smv = h.sealed_meta.view_of()
+    let sealed_raw: [u8] = h.sealed_bytes.view_of()
+    let cid: u32 = h.hot[idx].first_sealed
+    while cid != NONE_U32 {
+        let cidx: u64 = cid.to_u64()
+        let off: u64 = smv.byte_off[cidx].to_u64()
+        let ln: u64 = smv.byte_len[cidx].to_u64()
+        out.push(sealed_raw[off..(off + ln)].to_vec())
+        cid = smv.next_chunk[cidx]
+    }
+    if h.hot[idx].num_samples > 0u16 {
+        out.push(h.hot[idx].chunk.view_of().to_vec())
+    }
+    out
+}

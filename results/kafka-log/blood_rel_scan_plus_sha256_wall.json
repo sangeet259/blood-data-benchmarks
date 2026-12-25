@@ -1,0 +1,12 @@
+{
+  "cmd": "taskset -c 0 /home/antigravity/blood-bench/kafka-blood/bin/kafka-blood-log-rel scan /home/antigravity/blood-bench/baselines/kafka/data-full/bench-compact-0/00000000000000000000.log --prefix acct- --threads 1 --warmup 0 --iters 1 --sha256",
+  "scan_only_ms": 170.686,
+  "wall_with_sha256_median_ms": 1757.695,
+  "wall_with_sha256_all_ms": [
+    1757.1,
+    1757.695,
+    1760.917
+  ],
+  "sha256_overhead_est_ms": 1587.009,
+  "sha256": "4a7c3be258e0632b3680dafca7414b422b1b7334df3b3277c7c8ee97cd793b39"
+}

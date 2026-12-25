@@ -1,0 +1,545 @@
+namespace cdc_blood
+
+pub const SLOT_NONE: u32 = 0xFFFF_FFFFu32
+pub const EDGE_NONE: u32 = 0xFFFF_FFFFu32
+
+pub struct PlanError {
+    pub msg: str
+}
+
+@derive(Copy, Eq)
+pub struct TrieNode {
+    pub slot_id: u32
+    pub edge_start: u32
+    pub edge_end: u32
+    pub ht_off: u32
+    pub ht_mask: u32
+}
+
+@derive(Copy, Eq)
+pub struct TrieEdge {
+    pub key_word0: u64
+    pub key_off: u32
+    pub key_len: u32
+    pub child: u32
+    pub pad: u32
+}
+
+@derive(Copy, Eq)
+pub enum FilterKind {
+    EqStr,
+    NeqStr,
+    NotNull,
+    GteI64,
+    GtI64,
+    LteI64,
+    LtI64,
+    EqI64,
+    NeqI64,
+}
+
+@derive(Copy, Eq)
+pub struct FilterSpec {
+    pub slot: u32
+    pub kind: FilterKind
+    pub str_off: u32
+    pub str_len: u32
+    pub int_val: i64
+}
+
+pub struct DedupeSpec {
+    pub enabled: bool
+    pub window_cap: u64
+    pub key_slots: Vec<u32>
+    pub sep_off: u32
+    pub sep_len: u32
+}
+
+@derive(Copy, Eq)
+pub enum OutputKind {
+    CopyStr,
+    CopyI64,
+    Sha256Hex,
+    RedactLast4,
+    TierI64,
+}
+
+@derive(Copy, Eq)
+pub struct TierRule {
+    pub gte: i64
+    pub tag_json_off: u32
+    pub tag_json_len: u32
+}
+
+@derive(Copy, Eq)
+pub struct OutputSpec {
+    pub prefix_off: u32
+    pub prefix_len: u32
+    pub kind: OutputKind
+    pub slot: u32
+    pub aux_off: u32
+    pub aux_len: u32
+    pub aux2_off: u32
+    pub aux2_len: u32
+    pub rules_start: u32
+    pub rules_end: u32
+}
+
+pub struct PipelinePlan {
+    pub name: str
+    pub config_hash: u64
+    pub num_slots: u64
+    pub nodes: Vec<TrieNode>
+    pub edges: Vec<TrieEdge>
+    pub edge_ht: Vec<u32>
+    pub edge_keys: Vec<u8>
+    pub str_pool: Vec<u8>
+    pub filters: Vec<FilterSpec>
+    pub dedupe: DedupeSpec
+    pub outputs: Vec<OutputSpec>
+    pub tier_rules: Vec<TierRule>
+    pub base_out_overhead: u64
+}
+
+/// Fast 3-byte + length key hash used for O(1) per-node trie edge dispatch.
+@inline(always)
+@overflow(wrap)
+pub fn trie_key_hash(klen: u64, first: u8, last: u8) -> u64 {
+    let h = klen ^ (first.to_u64() << 8u64) ^ (last.to_u64() << 16u64)
+    (h * 0x9e37_79b9_7f4a_7c15u64) >> 48u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn pack_word0_slice(bs: [u8], off: u64, len: u64) -> u64 {
+    let take = if len < 8u64 { len } else { 8u64 }
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < take && off + i < bs.len() {
+        w = w | (bs[off + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    w
+}
+
+priv struct BuilderEdge {
+    key: str
+    child: u32
+}
+
+priv struct BuilderNode {
+    slot_id: u32
+    edges: Vec<BuilderEdge>
+}
+
+priv struct TrieBuilder {
+    nodes: Vec<BuilderNode>
+    next_slot: u32
+}
+
+priv fn make_trie_builder() -> TrieBuilder {
+    let nodes: Vec<BuilderNode> = []
+    nodes.push(BuilderNode { slot_id: SLOT_NONE, edges: [] })
+    TrieBuilder { nodes, next_slot: 0u32 }
+}
+
+priv fn trie_intern_path(mut tb: TrieBuilder, path: str) -> u32 fails { PlanError } {
+    if path.is_empty() {
+        fail PlanError { msg: "empty field path in pipeline config" }
+    }
+    let parts = path.split(".")
+    let cur: u64 = 0u64
+    for seg in parts {
+        if seg.is_empty() {
+            fail PlanError { msg: "empty path segment in '$path'" }
+        }
+        let found: u32 = SLOT_NONE
+        let edges_len = tb.nodes[cur].edges.len()
+        for ei in 0..edges_len {
+            if tb.nodes[cur].edges[ei].key == seg {
+                found = tb.nodes[cur].edges[ei].child
+                break
+            }
+        }
+        if found != SLOT_NONE {
+            cur = found.to_u64()
+        } else {
+            let child_id = tb.nodes.len().to_u32()
+            tb.nodes.push(BuilderNode { slot_id: SLOT_NONE, edges: [] })
+            tb.nodes[cur].edges.push(BuilderEdge { key: seg.clone(), child: child_id })
+            cur = child_id.to_u64()
+        }
+    }
+    if tb.nodes[cur].slot_id == SLOT_NONE {
+        tb.nodes[cur].slot_id = tb.next_slot
+        tb.next_slot += 1u32
+    }
+    tb.nodes[cur].slot_id
+}
+
+priv fn pool_push_bytes(mut pool: Vec<u8>, bs: [u8]) -> (u32, u32) {
+    let off = pool.len().to_u32()
+    for b in bs {
+        pool.push(b)
+    }
+    (off, bs.len().to_u32())
+}
+
+priv fn pool_push_str(mut pool: Vec<u8>, s: str) -> (u32, u32) {
+    let bs: [u8] = s
+    pool_push_bytes(mut pool, bs)
+}
+
+priv fn pool_push_json_quoted(mut pool: Vec<u8>, s: str) -> (u32, u32) {
+    let tmp = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    std.json.push_str(mut tmp, s)
+    pool_push_bytes(mut pool, tmp.view_of())
+}
+
+priv fn pool_push_json_inner(mut pool: Vec<u8>, s: str) -> (u32, u32) {
+    let tmp = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    std.json.push_str(mut tmp, s)
+    let v = tmp.view_of()
+    if v.len() >= 2u64 {
+        pool_push_bytes(mut pool, v[1u64..v.len() - 1u64])
+    } else {
+        (pool.len().to_u32(), 0u32)
+    }
+}
+
+priv fn pool_push_field_prefix(mut pool: Vec<u8>, field_name: str, is_first: bool) -> (u32, u32) {
+    let tmp = std.bytes.Bytes.with_capacity(field_name.len() + 8u64)
+    if is_first {
+        tmp.push_byte('{')
+    } else {
+        tmp.push_byte(',')
+    }
+    std.json.push_str(mut tmp, field_name)
+    tmp.push_byte(':')
+    pool_push_bytes(mut pool, tmp.view_of())
+}
+
+priv fn parse_filter_op(op: str) -> FilterKind fails { PlanError } {
+    if op == "eq" { return .EqStr }
+    if op == "neq" { return .NeqStr }
+    if op == "not_null" { return .NotNull }
+    if op == "gte_i64" { return .GteI64 }
+    if op == "gt_i64" { return .GtI64 }
+    if op == "lte_i64" { return .LteI64 }
+    if op == "lt_i64" { return .LtI64 }
+    if op == "eq_i64" { return .EqI64 }
+    if op == "neq_i64" { return .NeqI64 }
+    fail PlanError { msg: "unsupported filter op '$op'" }
+}
+
+priv fn parse_output_op(op: str) -> OutputKind fails { PlanError } {
+    if op == "copy_str" { return .CopyStr }
+    if op == "copy_i64" { return .CopyI64 }
+    if op == "sha256_hex" { return .Sha256Hex }
+    if op == "redact_last4" { return .RedactLast4 }
+    if op == "tier_i64" { return .TierI64 }
+    fail PlanError { msg: "unsupported output op '$op'" }
+}
+
+pub fn compile_plan(config_bytes: [u8]) -> PipelinePlan fails { PlanError } {
+    try {
+        compile_plan_inner(config_bytes)?
+    } catch {
+        PlanError { msg } => fail PlanError { msg }
+        std.json.Bad { at, expected, .. } => fail PlanError { msg: "invalid config JSON at byte $at (expected $expected)" }
+    }
+}
+
+priv fn compile_plan_inner(config_bytes: [u8]) -> PipelinePlan fails { PlanError, std.json.Bad } {
+    let config_hash = std.hash.wyhash(config_bytes, 0x517cc1b727220a95u64)
+    let root = std.json.Cursor.new(config_bytes)
+    let root_kind = root.kind()?
+    if root_kind != std.json.Kind.Object {
+        fail PlanError { msg: "pipeline config root must be a JSON object" }
+    }
+
+    let version = root.u64_or("version", 1u64)?
+    if version != 1u64 {
+        fail PlanError { msg: "unsupported pipeline config version $version (expected 1)" }
+    }
+
+    let name = root.str_or("name", "unnamed-pipeline")?
+
+    let tb = make_trie_builder()
+    let str_pool: Vec<u8> = []
+    let filters: Vec<FilterSpec> = []
+
+    // Compile filters[]
+    let opt_filters = root.opt_field("filters")?
+    if opt_filters is .Some(fc) {
+        let fk = fc.kind()?
+        if fk != std.json.Kind.Null {
+            if fk != std.json.Kind.Array {
+                fail PlanError { msg: "config.filters must be an array" }
+            }
+            let fiter = fc
+            loop {
+                let next_el = fiter.next_elem()?
+                let .Some(item) = next_el else { break }
+                let path = item.field("path")?.as_str()?
+                let op_str = item.field("op")?.as_str()?
+                let kind = parse_filter_op(op_str)?
+                let slot = trie_intern_path(mut tb, path)?
+
+                let str_off: u32 = 0u32
+                let str_len: u32 = 0u32
+                let int_val: i64 = 0i64
+
+                match kind {
+                    .EqStr | .NeqStr => {
+                        let vs = item.field("value")?.as_str()?
+                        let (so, sl) = pool_push_str(mut str_pool, vs)
+                        str_off = so
+                        str_len = sl
+                    }
+                    .NotNull => {}
+                    .GteI64 | .GtI64 | .LteI64 | .LtI64 | .EqI64 | .NeqI64 => {
+                        int_val = item.field("value")?.as_i64()?
+                    }
+                }
+                filters.push(FilterSpec { slot, kind, str_off, str_len, int_val })
+            }
+        }
+    }
+
+    // Compile dedupe
+    let dedupe_enabled: bool = false
+    let dedupe_cap: u64 = 0u64
+    let dedupe_slots: Vec<u32> = []
+    let sep_off: u32 = 0u32
+    let sep_len: u32 = 0u32
+
+    let opt_dedupe = root.opt_field("dedupe")?
+    if opt_dedupe is .Some(dc) {
+        let dk = dc.kind()?
+        if dk != std.json.Kind.Null {
+            if dk != std.json.Kind.Object {
+                fail PlanError { msg: "config.dedupe must be an object" }
+            }
+            dedupe_enabled = dc.bool_or("enabled", false)?
+            if dedupe_enabled {
+                dedupe_cap = dc.u64_or("window_cap", 65536u64)?
+                let sep = dc.str_or("separator", ":")?
+                let (so, sl) = pool_push_str(mut str_pool, sep)
+                sep_off = so
+                sep_len = sl
+
+                let kp = dc.field("key_paths")?
+                let kpk = kp.kind()?
+                if kpk != std.json.Kind.Array {
+                    fail PlanError { msg: "config.dedupe.key_paths must be an array" }
+                }
+                let kiter = kp
+                loop {
+                    let next_k = kiter.next_elem()?
+                    let .Some(kel) = next_k else { break }
+                    let kpath = kel.as_str()?
+                    let slot = trie_intern_path(mut tb, kpath)?
+                    dedupe_slots.push(slot)
+                }
+                if dedupe_slots.is_empty() {
+                    fail PlanError { msg: "config.dedupe.key_paths must not be empty when dedupe is enabled" }
+                }
+                if dedupe_cap == 0u64 {
+                    dedupe_enabled = false
+                }
+            }
+        }
+    }
+
+    // Compile outputs[]
+    let outputs: Vec<OutputSpec> = []
+    let tier_rules: Vec<TierRule> = []
+    let base_out_overhead: u64 = 4u64
+
+    let out_c = root.field("outputs")?
+    let ok = out_c.kind()?
+    if ok != std.json.Kind.Array {
+        fail PlanError { msg: "config.outputs must be an array" }
+    }
+    let oiter = out_c
+    let out_idx: u64 = 0u64
+    loop {
+        let next_o = oiter.next_elem()?
+        let .Some(item) = next_o else { break }
+        let out_name = item.field("out")?.as_str()?
+        let op_str = item.field("op")?.as_str()?
+        let path = item.field("path")?.as_str()?
+
+        let kind = parse_output_op(op_str)?
+        let slot = trie_intern_path(mut tb, path)?
+        let (prefix_off, prefix_len) = pool_push_field_prefix(mut str_pool, out_name, out_idx == 0u64)
+        base_out_overhead += prefix_len.to_u64()
+
+        let aux_off: u32 = 0u32
+        let aux_len: u32 = 0u32
+        let aux2_off: u32 = 0u32
+        let aux2_len: u32 = 0u32
+        let rules_start: u32 = 0u32
+        let rules_end: u32 = 0u32
+
+        match kind {
+            .CopyStr => {
+                base_out_overhead += 2u64
+            }
+            .CopyI64 => {
+                base_out_overhead += 24u64
+            }
+            .Sha256Hex => {
+                base_out_overhead += 66u64
+            }
+            .RedactLast4 => {
+                let pfx = item.str_or("prefix", "")?
+                let (ao, al) = pool_push_str(mut str_pool, pfx)
+                let (a2o, a2l) = pool_push_json_inner(mut str_pool, pfx)
+                aux_off = ao
+                aux_len = al
+                aux2_off = a2o
+                aux2_len = a2l
+                base_out_overhead += a2l.to_u64() + 16u64
+            }
+            .TierI64 => {
+                let def_s = item.field("default")?.as_str()?
+                let (doff, dlen) = pool_push_json_quoted(mut str_pool, def_s)
+                aux_off = doff
+                aux_len = dlen
+                let max_tag: u64 = dlen.to_u64()
+
+                rules_start = tier_rules.len().to_u32()
+                let opt_rules = item.opt_field("rules")?
+                if opt_rules is .Some(rc) {
+                    let rk = rc.kind()?
+                    if rk != std.json.Kind.Null {
+                        if rk != std.json.Kind.Array {
+                            fail PlanError { msg: "tier_i64.rules must be an array" }
+                        }
+                        let riter = rc
+                        loop {
+                            let next_r = riter.next_elem()?
+                            let .Some(rel) = next_r else { break }
+                            let gte = rel.field("gte")?.as_i64()?
+                            let tag_s = rel.field("tag")?.as_str()?
+                            let (toff, tlen) = pool_push_json_quoted(mut str_pool, tag_s)
+                            if tlen.to_u64() > max_tag { max_tag = tlen.to_u64() }
+                            tier_rules.push(TierRule { gte, tag_json_off: toff, tag_json_len: tlen })
+                        }
+                    }
+                }
+                rules_end = tier_rules.len().to_u32()
+                base_out_overhead += max_tag
+            }
+        }
+
+        outputs.push(OutputSpec {
+            prefix_off,
+            prefix_len,
+            kind,
+            slot,
+            aux_off,
+            aux_len,
+            aux2_off,
+            aux2_len,
+            rules_start,
+            rules_end,
+        })
+        out_idx += 1u64
+    }
+
+    if outputs.is_empty() {
+        fail PlanError { msg: "config.outputs must have at least one output field" }
+    }
+
+    // Flatten TrieBuilder into cache-compact CSR arrays + O(1) per-node open-addressed edge HT
+    let nodes: Vec<TrieNode> = Vec.with_capacity(tb.nodes.len())
+    let edges: Vec<TrieEdge> = []
+    let edge_ht: Vec<u32> = []
+    let edge_keys: Vec<u8> = []
+
+    for ni in 0..tb.nodes.len() {
+        let edge_start = edges.len().to_u32()
+        let num_e = tb.nodes[ni].edges.len()
+        for ei in 0..num_e {
+            let e_key_s: [u8] = tb.nodes[ni].edges[ei].key
+            let key_off = edge_keys.len().to_u32()
+            let key_len = e_key_s.len().to_u32()
+            let key_word0 = pack_word0_slice(e_key_s, 0u64, e_key_s.len())
+            for b in e_key_s {
+                edge_keys.push(b)
+            }
+            edges.push(TrieEdge {
+                key_word0,
+                key_off,
+                key_len,
+                child: tb.nodes[ni].edges[ei].child,
+                pad: 0u32,
+            })
+        }
+        let edge_end = edges.len().to_u32()
+
+        let ht_off: u32 = 0u32
+        let ht_mask: u32 = 0u32
+        if num_e > 0u64 {
+            let ht_cap: u64 = 16u64
+            while ht_cap < num_e * 4u64 {
+                ht_cap = ht_cap * 2u64
+            }
+            ht_off = edge_ht.len().to_u32()
+            ht_mask = (ht_cap - 1u64).to_u32()
+            for _ in 0..ht_cap {
+                edge_ht.push(EDGE_NONE)
+            }
+            let mask_u64 = ht_cap - 1u64
+            for ei in 0..num_e {
+                let global_ei = edge_start.to_u64() + ei
+                let e_key_s: [u8] = tb.nodes[ni].edges[ei].key
+                let kl = e_key_s.len()
+                let fb: u8 = if kl > 0u64 { e_key_s[0u64] } else { 0u8 }
+                let lb: u8 = if kl > 0u64 { e_key_s[kl - 1u64] } else { 0u8 }
+                let slot = trie_key_hash(kl, fb, lb) & mask_u64
+                loop {
+                    let abs_idx = ht_off.to_u64() + slot
+                    if edge_ht[abs_idx] == EDGE_NONE {
+                        edge_ht[abs_idx] = global_ei.to_u32()
+                        break
+                    }
+                    slot = (slot + 1u64) & mask_u64
+                }
+            }
+        }
+
+        nodes.push(TrieNode {
+            slot_id: tb.nodes[ni].slot_id,
+            edge_start,
+            edge_end,
+            ht_off,
+            ht_mask,
+        })
+    }
+
+    PipelinePlan {
+        name,
+        config_hash,
+        num_slots: tb.next_slot.to_u64(),
+        nodes,
+        edges,
+        edge_ht,
+        edge_keys,
+        str_pool,
+        filters,
+        dedupe: DedupeSpec {
+            enabled: dedupe_enabled,
+            window_cap: dedupe_cap,
+            key_slots: dedupe_slots,
+            sep_off,
+            sep_len,
+        },
+        outputs,
+        tier_rules,
+        base_out_overhead,
+    }
+}

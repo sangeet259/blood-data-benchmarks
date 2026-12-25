@@ -1,0 +1,41 @@
+{
+  "engine": "prometheus-tsdb-go",
+  "prometheus_version": "v0.317.0 (v3.17.0)",
+  "go_version": "go1.26.10",
+  "gogc": "200",
+  "workers": 4,
+  "cache_refs": true,
+  "wal_compression": "none",
+  "wal_sync": "segment_rollover_and_close",
+  "num_series": 100000,
+  "num_scrapes": 60,
+  "batch_size": 10000,
+  "total_samples": 6000000,
+  "elapsed_ms": 1063.056,
+  "samples_per_sec": 5644101.760422995,
+  "num_commits": 2400,
+  "commit_p50_us": 566,
+  "commit_p95_us": 1294,
+  "commit_p99_us": 5622,
+  "commit_p999_us": 10292,
+  "commit_max_us": 17300,
+  "head_num_series": 100000,
+  "wal_bytes": 84312064,
+  "steady_mem": {
+    "vm_rss_kib": 381692,
+    "vm_hwm_kib": 381692,
+    "vm_rss_mib": 372.74609375,
+    "vm_hwm_mib": 372.74609375
+  },
+  "tsdb_only_mem": {
+    "vm_rss_kib": 169284,
+    "vm_hwm_kib": 381752,
+    "vm_rss_mib": 165.31640625,
+    "vm_hwm_mib": 372.8046875
+  },
+  "tsdb_only_heap_mib": 129.9416961669922,
+  "go_heap_alloc_mib": 344.9982147216797,
+  "go_heap_inuse_mib": 353.7421875,
+  "go_num_gc": 0,
+  "go_gc_pause_total_ms": 0
+}

@@ -1,0 +1,18 @@
+{
+  "engine": "prometheus-tsdb-go",
+  "prometheus_version": "v0.317.0 (v3.17.0)",
+  "gogc": "100",
+  "wal_compression": "none",
+  "wal_bytes": 84246528,
+  "replay_elapsed_ms": 1017.952,
+  "recovered_series": 100000,
+  "post_replay_mem": {
+    "vm_rss_kib": 240284,
+    "vm_hwm_kib": 240284,
+    "vm_rss_mib": 234.65234375,
+    "vm_hwm_mib": 234.65234375
+  },
+  "go_heap_alloc_mib": 158.99832916259766,
+  "go_num_gc": 8,
+  "go_gc_pause_total_ms": 2.581805
+}

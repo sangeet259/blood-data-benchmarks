@@ -1,0 +1,2 @@
+Created topic off-lowlat-r2.
+50000 records sent, 27639.579878 records/sec (13.50 MB/sec), 387.29 ms avg latency, 626.00 ms max latency, 391 ms 50th, 526 ms 95th, 532 ms 99th, 537 ms 99.9th.

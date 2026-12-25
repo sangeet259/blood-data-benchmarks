@@ -1,0 +1,681 @@
+/// Kafka v2 RecordBatch & Record binary codec, validator, and zero-allocation scanner.
+///
+/// Exact on-disk / wire RecordBatch v2 header layout (61 bytes):
+///   [0..8)   baseOffset: i64 BE
+///   [8..12)  batchLength: i32 BE  (total_len = 12 + batchLength; batchLength >= 49)
+///   [12..16) partitionLeaderEpoch: i32 BE
+///   [16]     magic: u8            (must be 2)
+///   [17..21) crc: u32 BE          (CRC-32C Castagnoli over [21 .. 12 + batchLength))
+///   [21..23) attributes: i16 BE   (bits 0..2: compression 0=none,1=gzip,2=snappy,3=lz4,4=zstd)
+///   [23..27) lastOffsetDelta: i32 BE
+///   [27..35) baseTimestamp: i64 BE
+///   [35..43) maxTimestamp: i64 BE
+///   [43..51) producerId: i64 BE
+///   [51..53) producerEpoch: i16 BE
+///   [53..57) baseSequence: i32 BE
+///   [57..61) recordsCount: i32 BE
+///   [61..)   records (zigzag-varint encoded v2 Records)
+namespace kafka_blood
+
+pub const BATCH_HEADER_LEN: u64 = 61u64
+pub const BATCH_MIN_LENGTH: i32 = 49i32
+pub const BATCH_CRC_OFFSET: u64 = 21u64
+pub const BATCH_MAGIC_V2: u8 = 2u8
+pub const MAX_BATCH_BYTES: u64 = 67_108_864u64 // 64 MiB safety cap
+
+@derive(Copy, Eq, Show)
+pub enum BatchError {
+    Truncated,
+    InvalidLength,
+    InvalidMagic,
+    CrcMismatch,
+    InvalidVarint,
+    InvalidRecord,
+    UnsupportedCompression,
+}
+
+@derive(Copy, Eq)
+pub struct BatchHeader {
+    pub base_offset: i64,
+    pub batch_len: i32,
+    pub total_len: u64,
+    pub leader_epoch: i32,
+    pub magic: u8,
+    pub crc: u32,
+    pub attributes: i16,
+    pub last_offset_delta: i32,
+    pub base_ts: i64,
+    pub max_ts: i64,
+    pub producer_id: i64,
+    pub producer_epoch: i16,
+    pub base_seq: i32,
+    pub records_count: i32,
+}
+
+/// Zero-copy record view inside a decompressed/raw batch slice.
+/// `key_len == -1` means null key; `val_len == -1` means tombstone (null value).
+@derive(Copy)
+pub struct RecordSpan {
+    pub offset: i64,
+    pub timestamp: i64,
+    pub key_off: u64,
+    pub key_len: i32,
+    pub val_off: u64,
+    pub val_len: i32,
+    pub headers_off: u64,
+    pub headers_len: u64,
+    pub headers_count: i32,
+    pub next_pos: u64,
+}
+
+/// Owned record for building batches in tests, generator, and compactor.
+pub struct OwnedRecord {
+    pub offset_delta: i32,
+    pub ts_delta: i64,
+    pub has_key: bool,
+    pub key: Vec<u8>,
+    pub has_val: bool,
+    pub val: Vec<u8>,
+}
+
+/// Summary statistics from scanning one batch or a full log.
+@derive(Copy, Eq)
+pub struct ScanStats {
+    pub batches: u64 = 0u64,
+    pub records: u64 = 0u64,
+    pub key_bytes: u64 = 0u64,
+    pub val_bytes: u64 = 0u64,
+    pub tombstones: u64 = 0u64,
+    pub matched: u64 = 0u64,
+    pub has_offsets: bool = false,
+    pub first_offset: i64 = 0i64,
+    pub last_offset: i64 = 0i64,
+}
+
+// ============================================================================
+// Big-endian unaligned helpers (zero-unsafe, BIR-prover friendly)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+pub fn read_i16_be(d: [u8], at: u64) -> i16 {
+    std.bytes.load_u16_be(d, at).to_i16()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_u32_be(d: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_be(d, at)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_i32_be(d: [u8], at: u64) -> i32 {
+    std.bytes.load_u32_be(d, at).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_i64_be(d: [u8], at: u64) -> i64 {
+    std.bytes.load_u64_be(d, at).to_i64()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn put_u32_be(mut d: [u8], at: u64, v: u32) {
+    std.bytes.store_u32_be_slice(mut d, at, v)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn put_i32_be(mut d: [u8], at: u64, v: i32) {
+    std.bytes.store_u32_be_slice(mut d, at, v.to_u32())
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn put_i64_be(mut d: [u8], at: u64, v: i64) {
+    std.bytes.store_u64_be_slice(mut d, at, v.to_u64())
+}
+
+// ============================================================================
+// Unsigned LEB128 & ZigZag Varint codecs (hot 1-byte / 2-byte fast paths)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+pub fn read_uvarint32(d: [u8], mut pos: u64, end: u64) -> u32 fails { BatchError } {
+    if pos >= end || end > d.len() { fail BatchError.InvalidVarint }
+    let b0: u8 = d[pos]
+    pos += 1u64
+    if b0 < 0x80u8 { return b0.to_u32() }
+    let res: u32 = (b0 & 0x7fu8).to_u32()
+    if pos >= end { fail BatchError.InvalidVarint }
+    let b1: u8 = d[pos]
+    pos += 1u64
+    res |= (b1 & 0x7fu8).to_u32() << 7u32
+    if b1 < 0x80u8 { return res }
+    let shift: u32 = 14u32
+    while shift <= 28u32 {
+        if pos >= end { fail BatchError.InvalidVarint }
+        let b: u8 = d[pos]
+        pos += 1u64
+        res |= (b & 0x7fu8).to_u32() << shift
+        if b < 0x80u8 { return res }
+        shift += 7u32
+    }
+    fail BatchError.InvalidVarint
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_uvarint64(d: [u8], mut pos: u64, end: u64) -> u64 fails { BatchError } {
+    if pos >= end || end > d.len() { fail BatchError.InvalidVarint }
+    let b0: u8 = d[pos]
+    pos += 1u64
+    if b0 < 0x80u8 { return b0.to_u64() }
+    let res: u64 = (b0 & 0x7fu8).to_u64()
+    if pos >= end { fail BatchError.InvalidVarint }
+    let b1: u8 = d[pos]
+    pos += 1u64
+    res |= (b1 & 0x7fu8).to_u64() << 7u64
+    if b1 < 0x80u8 { return res }
+    let shift: u64 = 14u64
+    while shift <= 63u64 {
+        if pos >= end { fail BatchError.InvalidVarint }
+        let b: u8 = d[pos]
+        pos += 1u64
+        res |= (b & 0x7fu8).to_u64() << shift
+        if b < 0x80u8 { return res }
+        shift += 7u64
+    }
+    fail BatchError.InvalidVarint
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i32(raw: u32) -> i32 {
+    let half: u32 = raw >> 1u32
+    let sign: u32 = 0u32 - (raw & 1u32)
+    (half ^ sign).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i32(v: i32) -> u32 {
+    let u: u32 = v.to_u32()
+    let mask: u32 = if v < 0i32 { 0xffff_ffffu32 } else { 0u32 }
+    (u << 1u32) ^ mask
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i64(raw: u64) -> i64 {
+    let half: u64 = raw >> 1u64
+    let sign: u64 = 0u64 - (raw & 1u64)
+    (half ^ sign).to_i64()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i64(v: i64) -> u64 {
+    let u: u64 = v.to_u64()
+    let mask: u64 = if v < 0i64 { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }
+    (u << 1u64) ^ mask
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_varint32(d: [u8], mut pos: u64, end: u64) -> i32 fails { BatchError } {
+    let raw: u32 = read_uvarint32(d, mut pos, end)?
+    zigzag_decode_i32(raw)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_varint64(d: [u8], mut pos: u64, end: u64) -> i64 fails { BatchError } {
+    let raw: u64 = read_uvarint64(d, mut pos, end)?
+    zigzag_decode_i64(raw)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write_uvarint32(mut out: std.bytes.Bytes, v: u32) {
+    let x: u32 = v
+    while x >= 0x80u32 {
+        out.push_byte(((x & 0x7fu32) | 0x80u32).to_u8())
+        x = x >> 7u32
+    }
+    out.push_byte(x.to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write_uvarint64(mut out: std.bytes.Bytes, v: u64) {
+    let x: u64 = v
+    while x >= 0x80u64 {
+        out.push_byte(((x & 0x7fu64) | 0x80u64).to_u8())
+        x = x >> 7u64
+    }
+    out.push_byte(x.to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write_varint32(mut out: std.bytes.Bytes, v: i32) {
+    write_uvarint32(mut out, zigzag_encode_i32(v))
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write_varint64(mut out: std.bytes.Bytes, v: i64) {
+    write_uvarint64(mut out, zigzag_encode_i64(v))
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn uvarint32_len(v: u32) -> u64 {
+    if v < (1u32 << 7u32) { 1u64 }
+    else if v < (1u32 << 14u32) { 2u64 }
+    else if v < (1u32 << 21u32) { 3u64 }
+    else if v < (1u32 << 28u32) { 4u64 }
+    else { 5u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn varint32_len(v: i32) -> u64 {
+    uvarint32_len(zigzag_encode_i32(v))
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn varint64_len(v: i64) -> u64 {
+    let x: u64 = zigzag_encode_i64(v)
+    let n: u64 = 1u64
+    while x >= 0x80u64 {
+        x = x >> 7u64
+        n += 1u64
+    }
+    n
+}
+
+// ============================================================================
+// RecordBatch v2 header parse, CRC-32C verify, and in-place offset patching
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn parse_batch_header(d: [u8], pos: u64) -> BatchHeader fails { BatchError } {
+    let n: u64 = d.len()
+    if pos > n || n - pos < BATCH_HEADER_LEN { fail BatchError.Truncated }
+    let base_offset: i64 = read_i64_be(d, pos)
+    let batch_len: i32 = read_i32_be(d, pos + 8u64)
+    if batch_len < BATCH_MIN_LENGTH { fail BatchError.InvalidLength }
+    let total_len: u64 = 12u64 + batch_len.to_u64()
+    if total_len > MAX_BATCH_BYTES { fail BatchError.InvalidLength }
+    if total_len > n - pos { fail BatchError.Truncated }
+    let leader_epoch: i32 = read_i32_be(d, pos + 12u64)
+    let magic: u8 = d[pos + 16u64]
+    if magic != BATCH_MAGIC_V2 { fail BatchError.InvalidMagic }
+    let crc: u32 = read_u32_be(d, pos + 17u64)
+    let attributes: i16 = read_i16_be(d, pos + 21u64)
+    let last_offset_delta: i32 = read_i32_be(d, pos + 23u64)
+    let base_ts: i64 = read_i64_be(d, pos + 27u64)
+    let max_ts: i64 = read_i64_be(d, pos + 35u64)
+    let producer_id: i64 = read_i64_be(d, pos + 43u64)
+    let producer_epoch: i16 = read_i16_be(d, pos + 51u64)
+    let base_seq: i32 = read_i32_be(d, pos + 53u64)
+    let records_count: i32 = read_i32_be(d, pos + 57u64)
+    if last_offset_delta < 0i32 || records_count < 0i32 { fail BatchError.InvalidRecord }
+    BatchHeader {
+        base_offset,
+        batch_len,
+        total_len,
+        leader_epoch,
+        magic,
+        crc,
+        attributes,
+        last_offset_delta,
+        base_ts,
+        max_ts,
+        producer_id,
+        producer_epoch,
+        base_seq,
+        records_count,
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn verify_batch_crc(d: [u8], pos: u64, hdr: BatchHeader) -> bool {
+    let n: u64 = d.len()
+    if pos > n || hdr.total_len > n - pos || hdr.total_len < BATCH_HEADER_LEN { return false }
+    let computed: u32 = std.hash.crc32c(d[pos + BATCH_CRC_OFFSET..pos + hdr.total_len])
+    computed == hdr.crc
+}
+
+/// Validates every concatenated Kafka v2 RecordBatch in `raw` (magic == 2, exact CRC-32C),
+/// patches `baseOffset` and `partitionLeaderEpoch` in place (CRC starts at byte 21 so CRC stays valid!),
+/// and returns `(next_offset, batch_count, total_records)`.
+@overflow(wrap)
+pub fn validate_and_patch_batches(
+    mut raw: [u8],
+    start_offset: i64,
+    leader_epoch: i32,
+) -> (i64, u64, u64) fails { BatchError } {
+    let n: u64 = raw.len()
+    if n == 0u64 { fail BatchError.Truncated }
+    let pos: u64 = 0u64
+    let cur_offset: i64 = start_offset
+    let batches: u64 = 0u64
+    let records: u64 = 0u64
+    while pos < n {
+        let hdr: BatchHeader = parse_batch_header(raw, pos)?
+        if !verify_batch_crc(raw, pos, hdr) { fail BatchError.CrcMismatch }
+        put_i64_be(mut raw, pos, cur_offset)
+        put_i32_be(mut raw, pos + 12u64, leader_epoch)
+        cur_offset += hdr.last_offset_delta.to_i64() + 1i64
+        batches += 1u64
+        records += hdr.records_count.to_u64()
+        pos += hdr.total_len
+    }
+    (cur_offset, batches, records)
+}
+
+/// Decodes one Kafka v2 Record starting at `pos` within `data[..end]`. Zero heap allocation.
+@inline
+@overflow(wrap)
+pub fn decode_record_span(
+    data: [u8],
+    pos_in: u64,
+    end: u64,
+    base_offset: i64,
+    base_ts: i64,
+) -> RecordSpan fails { BatchError } {
+    let pos: u64 = pos_in
+    let rec_len: i32 = read_varint32(data, mut pos, end)?
+    if rec_len < 0i32 { fail BatchError.InvalidRecord }
+    let rec_len_u: u64 = rec_len.to_u64()
+    if pos > end || rec_len_u > end - pos { fail BatchError.Truncated }
+    let rec_end: u64 = pos + rec_len_u
+    // attributes (1 byte, unused in v2)
+    if pos >= rec_end { fail BatchError.Truncated }
+    pos += 1u64
+    let ts_delta: i64 = read_varint64(data, mut pos, rec_end)?
+    let off_delta: i32 = read_varint32(data, mut pos, rec_end)?
+    let key_len: i32 = read_varint32(data, mut pos, rec_end)?
+    let key_off: u64 = pos
+    if key_len > 0i32 {
+        let kl: u64 = key_len.to_u64()
+        if kl > rec_end - pos { fail BatchError.Truncated }
+        pos += kl
+    } else if key_len < -1i32 {
+        fail BatchError.InvalidRecord
+    }
+    let val_len: i32 = read_varint32(data, mut pos, rec_end)?
+    let val_off: u64 = pos
+    if val_len > 0i32 {
+        let vl: u64 = val_len.to_u64()
+        if vl > rec_end - pos { fail BatchError.Truncated }
+        pos += vl
+    } else if val_len < -1i32 {
+        fail BatchError.InvalidRecord
+    }
+    let headers_count: i32 = read_varint32(data, mut pos, rec_end)?
+    if headers_count < 0i32 { fail BatchError.InvalidRecord }
+    let headers_off: u64 = pos
+    let headers_len: u64 = rec_end - pos
+    RecordSpan {
+        offset: base_offset + off_delta.to_i64(),
+        timestamp: base_ts + ts_delta,
+        key_off,
+        key_len,
+        val_off,
+        val_len,
+        headers_off,
+        headers_len,
+        headers_count,
+        next_pos: rec_end,
+    }
+}
+
+/// Fast key-prefix check using overlapping word load for short prefixes.
+@inline(always)
+@overflow(wrap)
+pub fn slice_starts_with(data: [u8], off: u64, len: u64, prefix: [u8]) -> bool {
+    let plen: u64 = prefix.len()
+    if len < plen || off > data.len() || plen > data.len() - off { return false }
+    if plen == 0u64 { return true }
+    if plen >= 8u64 {
+        if std.bytes.load_u64_le(data, off) != std.bytes.load_u64_le(prefix, 0u64) { return false }
+        if plen <= 16u64 {
+            return std.bytes.load_u64_le(data, off + plen - 8u64) == std.bytes.load_u64_le(prefix, plen - 8u64)
+        }
+    } else if plen >= 4u64 {
+        return std.bytes.load_u32_le(data, off) == std.bytes.load_u32_le(prefix, 0u64)
+            && std.bytes.load_u32_le(data, off + plen - 4u64) == std.bytes.load_u32_le(prefix, plen - 4u64)
+    }
+    let i: u64 = 0u64
+    while i < plen {
+        if data[off + i] != prefix[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Scans all records in an uncompressed record payload `[start..end)` with zero heap allocations.
+@inline(never)
+@overflow(wrap)
+pub fn scan_records_slice(
+    data: [u8],
+    start: u64,
+    end: u64,
+    hdr: BatchHeader,
+    key_prefix: [u8],
+    check_prefix: bool,
+    mut stats: ScanStats,
+) fails { BatchError } {
+    let dlen: u64 = data.len()
+    if start > end || end > dlen { fail BatchError.Truncated }
+    let pos: u64 = start
+    let n_recs: u64 = hdr.records_count.to_u64()
+    let i: u64 = 0u64
+    while i < n_recs {
+        let span: RecordSpan = decode_record_span(data, pos, end, hdr.base_offset, hdr.base_ts)?
+        stats.records += 1u64
+        if span.key_len > 0i32 {
+            stats.key_bytes += span.key_len.to_u64()
+        }
+        if span.val_len > 0i32 {
+            stats.val_bytes += span.val_len.to_u64()
+        } else if span.val_len < 0i32 {
+            stats.tombstones += 1u64
+        }
+        if check_prefix {
+            if span.key_len >= 0i32 && slice_starts_with(data, span.key_off, span.key_len.to_u64(), key_prefix) {
+                stats.matched += 1u64
+            }
+        }
+        if !stats.has_offsets {
+            stats.has_offsets = true
+            stats.first_offset = span.offset
+            stats.last_offset = span.offset
+        } else {
+            if span.offset < stats.first_offset { stats.first_offset = span.offset }
+            if span.offset > stats.last_offset { stats.last_offset = span.offset }
+        }
+        pos = span.next_pos
+        i += 1u64
+    }
+}
+
+/// Scans one Kafka v2 RecordBatch at `data[pos..]`, validating CRC-32C and decoding all records.
+/// Supports uncompressed (`0`), gzip (`1`), and zstd (`4`) batches.
+@overflow(wrap)
+pub fn scan_one_batch(
+    data: [u8],
+    pos: u64,
+    key_prefix: [u8],
+    check_prefix: bool,
+    mut stats: ScanStats,
+    mut decomp_scratch: Vec<u8>,
+) -> u64 fails { BatchError } {
+    let hdr: BatchHeader = parse_batch_header(data, pos)?
+    if !verify_batch_crc(data, pos, hdr) { fail BatchError.CrcMismatch }
+    stats.batches += 1u64
+    let comp: i16 = hdr.attributes & 7i16
+    let rec_start: u64 = pos + BATCH_HEADER_LEN
+    let rec_end: u64 = pos + hdr.total_len
+    if comp == 0i16 {
+        scan_records_slice(data, rec_start, rec_end, hdr, key_prefix, check_prefix, mut stats)?
+    } else if comp == 1i16 {
+        decomp_scratch.clear()
+        let _ = try {
+            std.compress.gzip.decompress_into(data[rec_start..rec_end], MAX_BATCH_BYTES, mut decomp_scratch)?
+        } catch {
+            _ => fail BatchError.InvalidRecord
+        }
+        scan_records_slice(decomp_scratch.view_of(), 0u64, decomp_scratch.len(), hdr, key_prefix, check_prefix, mut stats)?
+    } else if comp == 4i16 {
+        decomp_scratch.clear()
+        let _ = try {
+            std.compress.zstd.decompress_into(data[rec_start..rec_end], MAX_BATCH_BYTES, mut decomp_scratch)?
+        } catch {
+            _ => fail BatchError.InvalidRecord
+        }
+        scan_records_slice(decomp_scratch.view_of(), 0u64, decomp_scratch.len(), hdr, key_prefix, check_prefix, mut stats)?
+    } else {
+        fail BatchError.UnsupportedCompression
+    }
+    pos + hdr.total_len
+}
+
+/// Appends one Kafka v2 Record into `out` from raw byte slices (zero intermediate allocation).
+@inline
+@overflow(wrap)
+pub fn append_v2_record_raw(
+    mut out: std.bytes.Bytes,
+    ts_delta: i64,
+    off_delta: i32,
+    has_key: bool,
+    key: [u8],
+    has_val: bool,
+    val: [u8],
+    headers_count: i32,
+    headers_raw: [u8],
+) {
+    let klen: i32 = if has_key { key.len().to_i32() } else { -1i32 }
+    let vlen: i32 = if has_val { val.len().to_i32() } else { -1i32 }
+    let body_len: u64 = 1u64
+        + varint64_len(ts_delta)
+        + varint32_len(off_delta)
+        + varint32_len(klen)
+        + (if has_key { key.len() } else { 0u64 })
+        + varint32_len(vlen)
+        + (if has_val { val.len() } else { 0u64 })
+        + varint32_len(headers_count)
+        + headers_raw.len()
+    write_varint32(mut out, body_len.to_i32())
+    out.push_byte(0u8) // attributes
+    write_varint64(mut out, ts_delta)
+    write_varint32(mut out, off_delta)
+    write_varint32(mut out, klen)
+    if has_key && key.len() > 0u64 { out.push_bytes(key) }
+    write_varint32(mut out, vlen)
+    if has_val && val.len() > 0u64 { out.push_bytes(val) }
+    write_varint32(mut out, headers_count)
+    if headers_raw.len() > 0u64 { out.push_bytes(headers_raw) }
+}
+
+/// Finalizes a RecordBatch header written at `batch_start` inside `out`:
+/// patches `batchLength`, `lastOffsetDelta`, `maxTimestamp`, `recordsCount`, and computes CRC-32C.
+@inline
+@overflow(wrap)
+pub fn finalize_record_batch(
+    mut out: std.bytes.Bytes,
+    batch_start: u64,
+    base_offset: i64,
+    leader_epoch: i32,
+    attributes: i16,
+    last_offset_delta: i32,
+    base_ts: i64,
+    max_ts: i64,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_seq: i32,
+    records_count: i32,
+) {
+    let end: u64 = out.len()
+    let batch_len: i32 = (end - batch_start - 12u64).to_i32()
+    {
+        let s: [u8] = out.slice_mut(batch_start, end)
+        put_i64_be(mut s, 0u64, base_offset)
+        put_i32_be(mut s, 8u64, batch_len)
+        put_i32_be(mut s, 12u64, leader_epoch)
+        s[16u64] = BATCH_MAGIC_V2
+        std.bytes.store_u16_be_slice(mut s, 21u64, attributes.to_u16())
+        put_i32_be(mut s, 23u64, last_offset_delta)
+        put_i64_be(mut s, 27u64, base_ts)
+        put_i64_be(mut s, 35u64, max_ts)
+        put_i64_be(mut s, 43u64, producer_id)
+        std.bytes.store_u16_be_slice(mut s, 51u64, producer_epoch.to_u16())
+        put_i32_be(mut s, 53u64, base_seq)
+        put_i32_be(mut s, 57u64, records_count)
+        let crc: u32 = std.hash.crc32c(s[BATCH_CRC_OFFSET..s.len()])
+        put_u32_be(mut s, 17u64, crc)
+    }
+}
+
+/// Reserves the 61-byte RecordBatch header placeholder in `out` and returns `batch_start`.
+@inline
+pub fn begin_record_batch(mut out: std.bytes.Bytes) -> u64 {
+    let start: u64 = out.len()
+    out.resize(start + BATCH_HEADER_LEN, 0u8)
+    start
+}
+
+/// Builds a complete valid Kafka v2 RecordBatch from `OwnedRecord`s into `out` (used in tests).
+@overflow(wrap)
+priv fn build_record_batch(
+    base_offset: i64,
+    base_ts: i64,
+    records: [OwnedRecord],
+    mut out: std.bytes.Bytes,
+) {
+    let start: u64 = begin_record_batch(mut out)
+    let max_ts: i64 = base_ts
+    let last_delta: i32 = 0i32
+    let empty: [u8] = b""
+    for i in 0u64..records.len() {
+        let r = records[i]
+        let ts: i64 = base_ts + r.ts_delta
+        if ts > max_ts { max_ts = ts }
+        last_delta = r.offset_delta
+        append_v2_record_raw(
+            mut out,
+            r.ts_delta,
+            r.offset_delta,
+            r.has_key,
+            r.key.view_of(),
+            r.has_val,
+            r.val.view_of(),
+            0i32,
+            empty,
+        )
+    }
+    finalize_record_batch(
+        mut out,
+        start,
+        base_offset,
+        0i32,
+        0i16,
+        last_delta,
+        base_ts,
+        max_ts,
+        -1i64,
+        -1i16,
+        -1i32,
+        records.len().to_i32(),
+    )
+}

@@ -1,0 +1,229 @@
+namespace cdc_blood
+
+@derive(std.Json)
+priv struct MetricsReport {
+    pipeline_name: str
+    input_path: str
+    output_path: str
+    threads: u64
+    input_bytes: u64
+    output_bytes: u64
+    lines_read: u64
+    events_emitted: u64
+    dropped_filter: u64
+    dropped_dedup: u64
+    elapsed_ms: f64
+    events_per_sec: f64
+    input_mb_per_sec: f64
+    checkpoints_committed: u64
+    resumed_from_offset: u64
+}
+
+priv struct CliArgs {
+    config_path: str
+    input_path: str
+    output_path: str
+    threads: u64
+    checkpoint_path: Option<str>
+    metrics_json_path: Option<str>
+    chunk_bytes: u64
+}
+
+priv struct CliError {
+    msg: str
+    usage: bool
+}
+
+priv fn usage_text() -> str {
+    "usage: cdc-blood [run] --config <pipeline.json> --input <in.ndjson|-> --output <out.ndjson|-> [--threads <N>] [--checkpoint <dir|file>] [--metrics-json <out.json>] [--chunk-bytes <N>]"
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliArgs fails { CliError } {
+    let config_path: str = ""
+    let input_path: str = ""
+    let output_path: str = ""
+    let threads: u64 = 1u64
+    let checkpoint_path: Option<str> = .None
+    let metrics_json_path: Option<str> = .None
+    let chunk_bytes: u64 = 0u64
+
+    let i: u64 = 0u64
+    let n = args.len()
+    if n == 0u64 {
+        fail CliError { msg: usage_text(), usage: true }
+    }
+    if args[0u64] == "run" {
+        i = 1u64
+    } else if args[0u64] == "-h" || args[0u64] == "--help" {
+        fail CliError { msg: usage_text(), usage: true }
+    }
+
+    while i < n {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            fail CliError { msg: usage_text(), usage: true }
+        } else if a == "--config" || a == "-c" {
+            if i + 1u64 >= n { fail CliError { msg: "missing value for $a", usage: true } }
+            config_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--input" || a == "-i" {
+            if i + 1u64 >= n { fail CliError { msg: "missing value for $a", usage: true } }
+            input_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--output" || a == "-o" {
+            if i + 1u64 >= n { fail CliError { msg: "missing value for $a", usage: true } }
+            output_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--threads" || a == "-t" {
+            if i + 1u64 >= n { fail CliError { msg: "missing value for $a", usage: true } }
+            threads = try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => fail CliError { msg: "invalid --threads value '${args[i + 1u64]}'", usage: true }
+                std.Overflow { .. } => fail CliError { msg: "--threads overflow", usage: true }
+            }
+            if threads < 1u64 || threads > 64u64 {
+                fail CliError { msg: "--threads must be between 1 and 64", usage: true }
+            }
+            i += 2u64
+        } else if a == "--checkpoint" {
+            if i + 1u64 >= n { fail CliError { msg: "missing value for --checkpoint", usage: true } }
+            checkpoint_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--metrics-json" {
+            if i + 1u64 >= n { fail CliError { msg: "missing value for --metrics-json", usage: true } }
+            metrics_json_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--chunk-bytes" {
+            if i + 1u64 >= n { fail CliError { msg: "missing value for --chunk-bytes", usage: true } }
+            chunk_bytes = try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => fail CliError { msg: "invalid --chunk-bytes value", usage: true }
+                std.Overflow { .. } => fail CliError { msg: "--chunk-bytes overflow", usage: true }
+            }
+            i += 2u64
+        } else {
+            fail CliError { msg: "unknown argument '$a'\n${usage_text()}", usage: true }
+        }
+    }
+
+    if config_path.is_empty() {
+        fail CliError { msg: "missing required --config <pipeline.json>", usage: true }
+    }
+    if input_path.is_empty() {
+        fail CliError { msg: "missing required --input <in.ndjson|->", usage: true }
+    }
+    if output_path.is_empty() {
+        fail CliError { msg: "missing required --output <out.ndjson|->", usage: true }
+    }
+
+    CliArgs {
+        config_path,
+        input_path,
+        output_path,
+        threads,
+        checkpoint_path,
+        metrics_json_path,
+        chunk_bytes,
+    }
+}
+
+priv fn write_metrics_file(
+    path: str,
+    plan_name: str,
+    cli: CliArgs,
+    stats: RunStats,
+) needs { std.sys.Fs } fails { RunError } {
+    let elapsed_ms = stats.elapsed_ns.to_f64() / 1_000_000.0
+    let secs = if stats.elapsed_ns > 0u64 { stats.elapsed_ns.to_f64() / 1_000_000_000.0 } else { 0.000001 }
+    let rep = MetricsReport {
+        pipeline_name: plan_name.clone(),
+        input_path: cli.input_path.clone(),
+        output_path: cli.output_path.clone(),
+        threads: cli.threads,
+        input_bytes: stats.input_bytes,
+        output_bytes: stats.output_bytes,
+        lines_read: stats.lines_read,
+        events_emitted: stats.events_emitted,
+        dropped_filter: stats.dropped_filter,
+        dropped_dedup: stats.dropped_dedup,
+        elapsed_ms,
+        events_per_sec: stats.lines_read.to_f64() / secs,
+        input_mb_per_sec: (stats.input_bytes.to_f64() / 1_048_576.0) / secs,
+        checkpoints_committed: stats.checkpoints_committed,
+        resumed_from_offset: stats.resumed_from_offset,
+    }
+    let json = std.json.encode(rep)
+    let out = std.bytes.Bytes.with_capacity(json.len() + 2u64)
+    out.push_str(json)
+    out.push_byte('\n')
+    try {
+        std.sys.Fs.write_atomic(path, out.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail RunError { msg: "failed writing metrics JSON to '$path'" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cli = try {
+            parse_cli(args)?
+        } catch {
+            CliError { msg, usage } => {
+                std.sys.Stdio.eprintln(msg)
+                return if usage { 2u8 } else { 1u8 }
+            }
+        }
+
+        let cfg_bytes = try {
+            std.sys.Fs.read(cli.config_path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed reading config '${cli.config_path}'")
+                return 1u8
+            }
+        }
+
+        let plan = try {
+            compile_plan(cfg_bytes.view_of())?
+        } catch {
+            PlanError { msg } => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+
+        let rcfg = RunConfig {
+            input_path: cli.input_path.clone(),
+            output_path: cli.output_path.clone(),
+            threads: cli.threads,
+            checkpoint_path: cli.checkpoint_path.clone(),
+            chunk_bytes: cli.chunk_bytes,
+        }
+
+        let stats = try {
+            if cli.threads <= 1u64 {
+                run_pipeline_1t(rcfg, plan)?
+            } else {
+                provide { std.tasks.PoolTasks } {
+                    run_pipeline(rcfg, plan)?
+                }
+            }
+        } catch {
+            RunError { msg } => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+
+        if cli.metrics_json_path is .Some(mpath) {
+            try {
+                write_metrics_file(mpath, plan.name, cli, stats)?
+            } catch {
+                RunError { msg } => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    return 1u8
+                }
+            }
+        }
+        0u8
+    }
+}

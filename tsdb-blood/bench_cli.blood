@@ -1,0 +1,1072 @@
+namespace tsdb.bench_cli
+
+// Benchmark & interoperability CLI matching `baselines/prometheus-tsdb/DATASET_SPEC.md`:
+//   - `ingest`:         PTSDB001 -> SINGLE unified 64-stripe concurrent `UnifiedHead` + shared `Mutex<Wal>`
+//                       (optional `--verify-query` runs q1..q6 live in-process immediately after ingest!)
+//   - `replay`:         separate-process parallel 4-worker WAL cold replay -> `UnifiedHead` + RSS JSON
+//   - `query`:          canonical 6-query suite (q1..q6, real runtime `pkg/regex` for q4) with 1 warmup pass
+//   - `export-gorilla`: GXOR0001 binary chunk dump for upstream Go `chunkenc.FromData` verification
+
+pub const PTSDB_MAGIC: [u8; 8] = b"PTSDB001"
+pub const GXOR_MAGIC: [u8; 8] = b"GXOR0001"
+
+@derive(Copy, std.Json, Show)
+pub struct ProcMem {
+    pub vm_rss_kib: u64
+    pub vm_hwm_kib: u64
+    pub vm_rss_mib: f64
+    pub vm_hwm_mib: f64
+}
+
+@derive(std.Json, Show)
+pub struct IngestReport {
+    pub engine: str
+    pub blood_version: str
+    pub head_mode: str
+    pub workers: u64
+    pub cache_refs: bool
+    pub wal_sync: str
+    pub wal_compression: str
+    pub num_series: u32
+    pub num_scrapes: u32
+    pub batch_size: u32
+    pub total_samples: u64
+    pub elapsed_ms: f64
+    pub samples_per_sec: f64
+    pub num_commits: u64
+    pub commit_p50_us: f64
+    pub commit_p95_us: f64
+    pub commit_p99_us: f64
+    pub commit_p999_us: f64
+    pub commit_max_us: f64
+    pub head_num_series: u64
+    pub wal_bytes: u64
+    pub steady_mem: ProcMem
+    pub tsdb_only_mem: ProcMem
+}
+
+@derive(std.Json, Show)
+pub struct ReplayReport {
+    pub engine: str
+    pub blood_version: str
+    pub head_mode: str
+    pub replay_workers: u64
+    pub wal_compression: str
+    pub wal_bytes: u64
+    pub replay_elapsed_ms: f64
+    pub recovered_series: u64
+    pub recovered_samples: u64
+    pub torn_bytes_truncated: u64
+    pub post_replay_mem: ProcMem
+}
+
+@derive(std.Json, Show)
+pub struct QueryResultJson {
+    pub name: str
+    pub matched_series: u64
+    pub total_samples: u64
+    pub sum: f64
+    pub avg: f64
+    pub min: f64
+    pub max: f64
+    pub sum_rate: f64
+    pub median_ms: f64
+    pub min_ms: f64
+    pub max_ms: f64
+}
+
+@derive(std.Json, Show)
+pub struct QueryReport {
+    pub engine: str
+    pub blood_version: str
+    pub head_mode: str
+    pub wal_compression: str
+    pub iterations: u64
+    pub mint: i64
+    pub maxt: i64
+    pub total_suite_median_ms: f64
+    pub mem: ProcMem
+    pub queries: Vec<QueryResultJson>
+}
+
+@derive(Copy, Show)
+pub struct DatasetHeader {
+    pub num_series: u32
+    pub num_scrapes: u32
+    pub batch_size: u32
+    pub base_ts_ms: i64
+    pub step_ms: i64
+    pub samples_off: u64
+}
+
+pub struct ParsedDatasetMeta {
+    pub header: DatasetHeader
+    pub series_offs: Vec<u64>
+    pub series_byte_lens: Vec<u16>
+    pub series_nlbls: Vec<u16>
+    pub series0_names: Vec<str>
+    pub series0_values: Vec<str>
+}
+
+pub enum CliError {
+    BadArgs { msg: str }
+    BadDataset { msg: str }
+}
+
+/// Parses `VmRSS:` and `VmHWM:` (in KiB) from Linux `/proc/self/status`.
+pub fn read_proc_mem() -> ProcMem needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text("/proc/self/status")? } catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    let rss: u64 = 0u64
+    let hwm: u64 = 0u64
+    let lines = text.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln: [u8] = lines[i]
+        if lines[i].starts_with("VmRSS:") {
+            rss = parse_first_u64_in_bytes(ln)
+        } else if lines[i].starts_with("VmHWM:") {
+            hwm = parse_first_u64_in_bytes(ln)
+        }
+        i += 1u64
+    }
+    ProcMem {
+        vm_rss_kib: rss
+        vm_hwm_kib: hwm
+        vm_rss_mib: rss.to_f64() / 1024.0
+        vm_hwm_mib: hwm.to_f64() / 1024.0
+    }
+}
+
+priv fn parse_first_u64_in_bytes(bs: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n && (bs[i] < 48u8 || bs[i] > 57u8) {
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 {
+        acc = acc * 10u64 + (bs[i] - 48u8).to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+/// Parses `PTSDB001` header and builds compact `(raw_lbl_off, raw_lbl_len, nlbl)` metadata over mapped bytes.
+pub fn parse_dataset_meta(raw: [u8], want_offsets: bool) -> ParsedDatasetMeta fails { CliError } {
+    let nbytes: u64 = raw.len()
+    if nbytes < 40u64 {
+        fail CliError.BadDataset { msg: "dataset file shorter than 40B header" }
+    }
+    if !std.bytes.eq(raw[0u64..8u64], PTSDB_MAGIC) {
+        fail CliError.BadDataset { msg: "bad PTSDB001 magic" }
+    }
+    let ver: u32 = std.bytes.load_u32_le(raw, 8u64)
+    if ver != 1u32 {
+        fail CliError.BadDataset { msg: "unsupported PTSDB version" }
+    }
+    let num_series: u32 = std.bytes.load_u32_le(raw, 12u64)
+    let num_scrapes: u32 = std.bytes.load_u32_le(raw, 16u64)
+    let batch_size: u32 = std.bytes.load_u32_le(raw, 20u64)
+    let base_ts_ms: i64 = std.bytes.load_i64_le(raw, 24u64)
+    let step_ms: i64 = std.bytes.load_i64_le(raw, 32u64)
+
+    let ns: u64 = num_series.to_u64()
+    let series_offs: Vec<u64> = if want_offsets { Vec.with_capacity(ns) } else { [] }
+    let series_lens: Vec<u16> = if want_offsets { Vec.with_capacity(ns) } else { [] }
+    let series_nlbls: Vec<u16> = if want_offsets { Vec.with_capacity(ns) } else { [] }
+    let s0_names: Vec<str> = []
+    let s0_values: Vec<str> = []
+
+    let pos: u64 = 40u64
+    let s: u64 = 0u64
+    while s < ns {
+        if pos + 2u64 > nbytes {
+            fail CliError.BadDataset { msg: "truncated series dictionary" }
+        }
+        let nlbl_u16: u16 = std.bytes.load_u16_le(raw, pos)
+        let nlbl: u64 = nlbl_u16.to_u64()
+        pos += 2u64
+        let lbl_start: u64 = pos
+        let li: u64 = 0u64
+        while li < nlbl {
+            if pos + 2u64 > nbytes {
+                fail CliError.BadDataset { msg: "truncated label name len" }
+            }
+            let nlen: u64 = std.bytes.load_u16_le(raw, pos).to_u64()
+            pos += 2u64
+            if pos + nlen + 2u64 > nbytes {
+                fail CliError.BadDataset { msg: "truncated label name" }
+            }
+            if s == 0u64 {
+                s0_names.push(std.text.from_utf8_lossy(raw[pos..(pos + nlen)]))
+            }
+            pos += nlen
+            let vlen: u64 = std.bytes.load_u16_le(raw, pos).to_u64()
+            pos += 2u64
+            if pos + vlen > nbytes {
+                fail CliError.BadDataset { msg: "truncated label val" }
+            }
+            if s == 0u64 {
+                s0_values.push(std.text.from_utf8_lossy(raw[pos..(pos + vlen)]))
+            }
+            pos += vlen
+            li += 1u64
+        }
+        if want_offsets {
+            series_offs.push(lbl_start)
+            series_lens.push((pos - lbl_start).to_u16())
+            series_nlbls.push(nlbl_u16)
+        }
+        s += 1u64
+    }
+
+    ParsedDatasetMeta {
+        header: DatasetHeader {
+            num_series: num_series
+            num_scrapes: num_scrapes
+            batch_size: batch_size
+            base_ts_ms: base_ts_ms
+            step_ms: step_ms
+            samples_off: pos
+        }
+        series_offs: move series_offs
+        series_byte_lens: move series_lens
+        series_nlbls: move series_nlbls
+        series0_names: move s0_names
+        series0_values: move s0_values
+    }
+}
+
+priv fn parse_sync_policy(s: str) -> tsdb.wal.SyncPolicy fails { CliError } {
+    if s == "none" || s == "pagecache" { return tsdb.wal.SyncPolicy.None }
+    if s == "ordered" || s == "fdatasync" { return tsdb.wal.SyncPolicy.Ordered }
+    if s == "fsync" || s == "stable" { return tsdb.wal.SyncPolicy.Stable }
+    fail CliError.BadArgs { msg: "invalid --wal-sync value: $s" }
+}
+
+priv fn sync_policy_name(p: tsdb.wal.SyncPolicy) -> str {
+    match p {
+        .None => "none"
+        .Ordered => "fdatasync"
+        .Stable => "fsync"
+    }
+}
+
+priv fn parse_wal_comp(s: str) -> tsdb.wal.WalCompression fails { CliError } {
+    if s == "none" || s == "false" { return tsdb.wal.WalCompression.None }
+    if s == "snappy" || s == "true" { return tsdb.wal.WalCompression.Snappy }
+    fail CliError.BadArgs { msg: "invalid --wal-compress value: $s" }
+}
+
+priv fn wal_comp_name(c: tsdb.wal.WalCompression) -> str {
+    match c {
+        .None => "none"
+        .Snappy => "snappy"
+    }
+}
+
+priv fn parse_flag_val(args: [str], mut i: u64, flag: str) -> Option<str> {
+    let a: str = args[i]
+    let eq_prefix = "$flag="
+    if a.starts_with(eq_prefix) {
+        let bs: [u8] = a
+        let plen: u64 = eq_prefix.len()
+        return .Some(std.text.from_utf8_lossy(bs[plen..bs.len()]))
+    }
+    if a == flag && i + 1u64 < args.len() {
+        i += 1u64
+        return .Some(args[i].clone())
+    }
+    .None
+}
+
+priv fn percentile_ns_to_us(sorted_ns: [u64], pct_num: u64, pct_den: u64) -> f64 {
+    let n: u64 = sorted_ns.len()
+    if n == 0u64 { return 0.0 }
+    if pct_num >= pct_den {
+        return sorted_ns[n - 1u64].to_f64() / 1000.0
+    }
+    let idx: u64 = ((n - 1u64) * pct_num) / pct_den
+    sorted_ns[idx].to_f64() / 1000.0
+}
+
+priv fn write_json_out(out_path: str, json_text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let with_nl = "$json_text\n"
+    if out_path == "-" || out_path == "" {
+        std.sys.Stdio.write_out(with_nl)?
+    } else {
+        std.sys.write_text(out_path, with_nl)?
+    }
+}
+
+priv fn close_read_map_quiet(move m: std.ReadMap) {
+    let _ = try { std.ReadMap.close(move m)? } catch { std.os.Errno { .. } => () }
+}
+
+priv struct IngestWorkerOut {
+    pub lat_ns: Vec<u64>
+    pub failed: bool
+}
+
+/// Runs one concurrent worker `wid` appending directly into the SINGLE unified 64-stripe
+/// `UnifiedHead` and shared `Mutex<Wal>`, matching upstream Prometheus `tsdb.Head` concurrency!
+@overflow(wrap)
+priv fn run_unified_ingest_worker(
+    wid: u64,
+    workers: u64,
+    raw_ds: [u8],
+    series_offs: [u64],
+    series_lens: [u16],
+    series_nlbls: [u16],
+    hdr: DatasetHeader,
+    batch_per_worker: u64,
+    cache_refs: bool,
+    comp: tsdb.wal.WalCompression,
+    head: view tsdb.striped.UnifiedHead,
+    wal_mu: view std.sync.Mutex<tsdb.wal.Wal>,
+) -> IngestWorkerOut needs { std.sys.Fs } {
+    let ns: u64 = hdr.num_series.to_u64()
+    let nt: u64 = hdr.num_scrapes.to_u64()
+    let est_local: u64 = (ns / workers) + 8u64
+    let app = tsdb.striped.StripedAppender.with_capacity(batch_per_worker)
+    let cached_refs: Vec<u32> = if cache_refs { Vec.filled(est_local, tsdb.striped.NONE_U32) } else { [] }
+    let lat_ns: Vec<u64> = Vec.with_capacity(((nt * est_local) / batch_per_worker) + 16u64)
+
+    let batch_s_ids: Vec<u32> = Vec.with_capacity(batch_per_worker)
+    let batch_l_idxs: Vec<u32> = Vec.with_capacity(batch_per_worker)
+    let batch_ts: Vec<i64> = Vec.with_capacity(batch_per_worker)
+    let batch_vals: Vec<f64> = Vec.with_capacity(batch_per_worker)
+    let resolved_refs: Vec<u32> = Vec.with_capacity(batch_per_worker)
+
+    let in_batch: u64 = 0u64
+    let t: u64 = 0u64
+    while t < nt {
+        let scrape_base: u64 = hdr.samples_off + (t * ns * 24u64)
+        let s: u64 = wid
+        let local_idx: u64 = 0u64
+        while s < ns {
+            let rec_off: u64 = scrape_base + s * 24u64
+            let ts_ms: i64 = std.bytes.load_i64_le(raw_ds, rec_off + 8u64)
+            let val: f64 = std.f64.from_bits(std.bytes.load_u64_le(raw_ds, rec_off + 16u64))
+
+            if cache_refs && cached_refs[local_idx] != tsdb.striped.NONE_U32 {
+                app.append(cached_refs[local_idx], ts_ms, val)
+            } else {
+                batch_s_ids.push(s.to_u32())
+                batch_l_idxs.push(local_idx.to_u32())
+                batch_ts.push(ts_ms)
+                batch_vals.push(val)
+            }
+            in_batch += 1u64
+
+            if in_batch >= batch_per_worker {
+                if batch_s_ids.len() > 0u64 {
+                    tsdb.striped.resolve_batch_series_striped(
+                        head, mut app, raw_ds, batch_s_ids.view_of(),
+                        series_offs, series_lens, series_nlbls, mut resolved_refs,
+                    )
+                    let rn: u64 = resolved_refs.len()
+                    let ri: u64 = 0u64
+                    while ri < rn {
+                        let r: u32 = resolved_refs[ri]
+                        if cache_refs {
+                            cached_refs[batch_l_idxs[ri].to_u64()] = r
+                        }
+                        app.append(r, batch_ts[ri], batch_vals[ri])
+                        ri += 1u64
+                    }
+                    batch_s_ids.clear()
+                    batch_l_idxs.clear()
+                    batch_ts.clear()
+                    batch_vals.clear()
+                }
+                let c0: u64 = std.perf.now_ns()
+                let ok: bool = try {
+                    let _ = tsdb.striped.commit_striped_with_wal(head, wal_mu, comp, mut app)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !ok {
+                    return IngestWorkerOut { lat_ns: move lat_ns, failed: true }
+                }
+                lat_ns.push(std.perf.now_ns() - c0)
+                in_batch = 0u64
+            }
+
+            s += workers
+            local_idx += 1u64
+        }
+        t += 1u64
+    }
+
+    if in_batch > 0u64 {
+        if batch_s_ids.len() > 0u64 {
+            tsdb.striped.resolve_batch_series_striped(
+                head, mut app, raw_ds, batch_s_ids.view_of(),
+                series_offs, series_lens, series_nlbls, mut resolved_refs,
+            )
+            let rn: u64 = resolved_refs.len()
+            let ri: u64 = 0u64
+            while ri < rn {
+                let r: u32 = resolved_refs[ri]
+                if cache_refs {
+                    cached_refs[batch_l_idxs[ri].to_u64()] = r
+                }
+                app.append(r, batch_ts[ri], batch_vals[ri])
+                ri += 1u64
+            }
+            batch_s_ids.clear()
+            batch_l_idxs.clear()
+            batch_ts.clear()
+            batch_vals.clear()
+        }
+        let c0: u64 = std.perf.now_ns()
+        let ok: bool = try {
+            let _ = tsdb.striped.commit_striped_with_wal(head, wal_mu, comp, mut app)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok {
+            return IngestWorkerOut { lat_ns: move lat_ns, failed: true }
+        }
+        lat_ns.push(std.perf.now_ns() - c0)
+    }
+
+    IngestWorkerOut { lat_ns: move lat_ns, failed: false }
+}
+
+priv fn run_unified_workers_rec(
+    wid: u64,
+    workers: u64,
+    raw_ds: [u8],
+    series_offs: [u64],
+    series_lens: [u16],
+    series_nlbls: [u16],
+    hdr: DatasetHeader,
+    batch_per_worker: u64,
+    cache_refs: bool,
+    comp: tsdb.wal.WalCompression,
+    head: view tsdb.striped.UnifiedHead,
+    wal_mu: view std.sync.Mutex<tsdb.wal.Wal>,
+    mut outs: Vec<IngestWorkerOut>,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    if wid + 1u64 >= workers {
+        outs.push(run_unified_ingest_worker(
+            wid, workers, raw_ds, series_offs, series_lens, series_nlbls,
+            hdr, batch_per_worker, cache_refs, comp, head, wal_mu,
+        ))
+        return
+    }
+    scope {
+        let task = fork {
+            run_unified_ingest_worker(
+                wid, workers, raw_ds, series_offs, series_lens, series_nlbls,
+                hdr, batch_per_worker, cache_refs, comp, head, wal_mu,
+            )
+        }
+        run_unified_workers_rec(
+            wid + 1u64, workers, raw_ds, series_offs, series_lens, series_nlbls,
+            hdr, batch_per_worker, cache_refs, comp, head, wal_mu, mut outs,
+        )
+        let wout = std.tasks.Task.join_ok(move task)
+        outs.push(move wout)
+    }
+}
+
+/// Runs the canonical 6-query suite (`q1..q6`, using real runtime `pkg/regex` on `q4`)
+/// against a live `UnifiedHead`, with 1 untimed warmup pass followed by `iters` timed full-suite passes.
+pub fn run_canonical_query_suite(
+    head: tsdb.striped.UnifiedHead,
+    hdr: DatasetHeader,
+    s0_names: [str],
+    s0_values: [str],
+    iters: u64,
+    wal_comp: tsdb.wal.WalCompression,
+) -> QueryReport needs { std.sys.Fs } {
+    let mint: i64 = hdr.base_ts_ms - 1000i64
+    let maxt: i64 = hdr.base_ts_ms + hdr.num_scrapes.to_i64() * hdr.step_ms + 1000i64
+    let q6_min: i64 = hdr.base_ts_ms + (hdr.num_scrapes / 4u32).to_i64() * hdr.step_ms
+    let q6_max: i64 = hdr.base_ts_ms + ((hdr.num_scrapes * 3u32) / 4u32).to_i64() * hdr.step_ms
+
+    let s0_matchers: Vec<tsdb.index.Matcher> = []
+    let li: u64 = 0u64
+    while li < s0_names.len() {
+        s0_matchers.push(tsdb.index.Matcher.Eq {
+            name: s0_names[li].clone()
+            value: s0_values[li].clone()
+        })
+        li += 1u64
+    }
+
+    let m2: [tsdb.index.Matcher; 2] = [
+        tsdb.index.Matcher.Eq { name: "env", value: "prod" },
+        tsdb.index.Matcher.Eq { name: "status", value: "error" },
+    ]
+    let m3: [tsdb.index.Matcher; 2] = [
+        tsdb.index.Matcher.Eq { name: "__name__", value: "kafka_server_brokertopicmetrics_messagesin_total" },
+        tsdb.index.Matcher.Eq { name: "env", value: "prod" },
+    ]
+    // Genuine runtime `pkg/regex` matcher (`topic=~"cdc-.*"`, `status!="ok"`), ZERO prefix shortcut!
+    let m4: [tsdb.index.Matcher; 2] = [
+        tsdb.index.Matcher.Regex { name: "topic", pattern: "cdc-.*" },
+        tsdb.index.Matcher.Neq { name: "status", value: "ok" },
+    ]
+    let m5: [tsdb.index.Matcher; 2] = [
+        tsdb.index.Matcher.Eq { name: "cluster", value: "prod-us-east" },
+        tsdb.index.Matcher.Eq { name: "__name__", value: "kafka_network_requestmetrics_totaltimems" },
+    ]
+    let m6: [tsdb.index.Matcher; 2] = [
+        tsdb.index.Matcher.Eq { name: "env", value: "prod" },
+        tsdb.index.Matcher.Eq { name: "broker", value: "broker-0" },
+    ]
+
+    // 1 untimed full-suite warmup pass (matching Go `bench_prom_tsdb query` parity!).
+    let _ = tsdb.striped.query_suite_stats_unified(head, s0_matchers.view_of(), mint, maxt, true)
+    let _ = tsdb.striped.query_suite_stats_unified(head, m2, mint, maxt, false)
+    let _ = tsdb.striped.query_suite_stats_unified(head, m3, mint, maxt, true)
+    let _ = tsdb.striped.query_suite_stats_unified(head, m4, mint, maxt, false)
+    let _ = tsdb.striped.query_suite_stats_unified(head, m5, mint, maxt, false)
+    let _ = tsdb.striped.query_suite_stats_unified(head, m6, q6_min, q6_max, false)
+
+    let t1: Vec<u64> = Vec.with_capacity(iters)
+    let t2: Vec<u64> = Vec.with_capacity(iters)
+    let t3: Vec<u64> = Vec.with_capacity(iters)
+    let t4: Vec<u64> = Vec.with_capacity(iters)
+    let t5: Vec<u64> = Vec.with_capacity(iters)
+    let t6: Vec<u64> = Vec.with_capacity(iters)
+    let suite_times: Vec<u64> = Vec.with_capacity(iters)
+
+    let r1 = tsdb.head.SuiteQueryStats { matched_series: 0u64, total_samples: 0u64, sum: 0.0, avg: 0.0, min_v: 0.0, max_v: 0.0, sum_rate: 0.0 }
+    let r2 = tsdb.head.SuiteQueryStats { matched_series: 0u64, total_samples: 0u64, sum: 0.0, avg: 0.0, min_v: 0.0, max_v: 0.0, sum_rate: 0.0 }
+    let r3 = tsdb.head.SuiteQueryStats { matched_series: 0u64, total_samples: 0u64, sum: 0.0, avg: 0.0, min_v: 0.0, max_v: 0.0, sum_rate: 0.0 }
+    let r4 = tsdb.head.SuiteQueryStats { matched_series: 0u64, total_samples: 0u64, sum: 0.0, avg: 0.0, min_v: 0.0, max_v: 0.0, sum_rate: 0.0 }
+    let r5 = tsdb.head.SuiteQueryStats { matched_series: 0u64, total_samples: 0u64, sum: 0.0, avg: 0.0, min_v: 0.0, max_v: 0.0, sum_rate: 0.0 }
+    let r6 = tsdb.head.SuiteQueryStats { matched_series: 0u64, total_samples: 0u64, sum: 0.0, avg: 0.0, min_v: 0.0, max_v: 0.0, sum_rate: 0.0 }
+
+    let it: u64 = 0u64
+    while it < iters {
+        let s_t0: u64 = std.perf.now_ns()
+        let a1: u64 = std.perf.now_ns()
+        r1 = tsdb.striped.query_suite_stats_unified(head, s0_matchers.view_of(), mint, maxt, true)
+        t1.push(std.perf.now_ns() - a1)
+
+        let a2: u64 = std.perf.now_ns()
+        r2 = tsdb.striped.query_suite_stats_unified(head, m2, mint, maxt, false)
+        t2.push(std.perf.now_ns() - a2)
+
+        let a3: u64 = std.perf.now_ns()
+        r3 = tsdb.striped.query_suite_stats_unified(head, m3, mint, maxt, true)
+        t3.push(std.perf.now_ns() - a3)
+
+        let a4: u64 = std.perf.now_ns()
+        r4 = tsdb.striped.query_suite_stats_unified(head, m4, mint, maxt, false)
+        t4.push(std.perf.now_ns() - a4)
+
+        let a5: u64 = std.perf.now_ns()
+        r5 = tsdb.striped.query_suite_stats_unified(head, m5, mint, maxt, false)
+        t5.push(std.perf.now_ns() - a5)
+
+        let a6: u64 = std.perf.now_ns()
+        r6 = tsdb.striped.query_suite_stats_unified(head, m6, q6_min, q6_max, false)
+        t6.push(std.perf.now_ns() - a6)
+
+        suite_times.push(std.perf.now_ns() - s_t0)
+        it += 1u64
+    }
+
+    t1.sort(); t2.sort(); t3.sort(); t4.sort(); t5.sort(); t6.sort(); suite_times.sort()
+    let mid: u64 = iters / 2u64
+    let last: u64 = iters - 1u64
+
+    let qlist: Vec<QueryResultJson> = []
+    qlist.push(QueryResultJson {
+        name: "q1_single_series", matched_series: r1.matched_series, total_samples: r1.total_samples,
+        sum: r1.sum, avg: r1.avg, min: r1.min_v, max: r1.max_v, sum_rate: r1.sum_rate,
+        median_ms: t1[mid].to_f64() / 1_000_000.0, min_ms: t1[0u64].to_f64() / 1_000_000.0, max_ms: t1[last].to_f64() / 1_000_000.0,
+    })
+    qlist.push(QueryResultJson {
+        name: "q2_prod_errors", matched_series: r2.matched_series, total_samples: r2.total_samples,
+        sum: r2.sum, avg: r2.avg, min: r2.min_v, max: r2.max_v, sum_rate: r2.sum_rate,
+        median_ms: t2[mid].to_f64() / 1_000_000.0, min_ms: t2[0u64].to_f64() / 1_000_000.0, max_ms: t2[last].to_f64() / 1_000_000.0,
+    })
+    qlist.push(QueryResultJson {
+        name: "q3_kafka_messages_rate", matched_series: r3.matched_series, total_samples: r3.total_samples,
+        sum: r3.sum, avg: r3.avg, min: r3.min_v, max: r3.max_v, sum_rate: r3.sum_rate,
+        median_ms: t3[mid].to_f64() / 1_000_000.0, min_ms: t3[0u64].to_f64() / 1_000_000.0, max_ms: t3[last].to_f64() / 1_000_000.0,
+    })
+    qlist.push(QueryResultJson {
+        name: "q4_regex_cdc_topics", matched_series: r4.matched_series, total_samples: r4.total_samples,
+        sum: r4.sum, avg: r4.avg, min: r4.min_v, max: r4.max_v, sum_rate: r4.sum_rate,
+        median_ms: t4[mid].to_f64() / 1_000_000.0, min_ms: t4[0u64].to_f64() / 1_000_000.0, max_ms: t4[last].to_f64() / 1_000_000.0,
+    })
+    qlist.push(QueryResultJson {
+        name: "q5_high_fanout_cluster", matched_series: r5.matched_series, total_samples: r5.total_samples,
+        sum: r5.sum, avg: r5.avg, min: r5.min_v, max: r5.max_v, sum_rate: r5.sum_rate,
+        median_ms: t5[mid].to_f64() / 1_000_000.0, min_ms: t5[0u64].to_f64() / 1_000_000.0, max_ms: t5[last].to_f64() / 1_000_000.0,
+    })
+    qlist.push(QueryResultJson {
+        name: "q6_half_window_range", matched_series: r6.matched_series, total_samples: r6.total_samples,
+        sum: r6.sum, avg: r6.avg, min: r6.min_v, max: r6.max_v, sum_rate: r6.sum_rate,
+        median_ms: t6[mid].to_f64() / 1_000_000.0, min_ms: t6[0u64].to_f64() / 1_000_000.0, max_ms: t6[last].to_f64() / 1_000_000.0,
+    })
+
+    let mem = read_proc_mem()
+    QueryReport {
+        engine: "tsdb-blood"
+        blood_version: "0.0.22"
+        head_mode: "unified-64-stripe"
+        wal_compression: wal_comp_name(wal_comp)
+        iterations: iters
+        mint: mint
+        maxt: maxt
+        total_suite_median_ms: suite_times[mid].to_f64() / 1_000_000.0
+        mem: mem
+        queries: move qlist
+    }
+}
+
+pub fn cmd_ingest(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, CliError } {
+    let data_path: str = "prom_dataset.bin"
+    let db_dir: str = "tsdb_data"
+    let workers: u64 = 4u64
+    let sync_pol = tsdb.wal.SyncPolicy.None
+    let wal_comp = tsdb.wal.WalCompression.None
+    let cache_refs: bool = true
+    let out_json: str = "-"
+    let verify_query_out: str = ""
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        if parse_flag_val(args, mut i, "--data") is .Some(v) { data_path = move v }
+        else if parse_flag_val(args, mut i, "-data") is .Some(v) { data_path = move v }
+        else if parse_flag_val(args, mut i, "--db") is .Some(v) { db_dir = move v }
+        else if parse_flag_val(args, mut i, "-db") is .Some(v) { db_dir = move v }
+        else if parse_flag_val(args, mut i, "--workers") is .Some(v) {
+            workers = try { std.num.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => 4u64 }
+        }
+        else if parse_flag_val(args, mut i, "-workers") is .Some(v) {
+            workers = try { std.num.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => 4u64 }
+        }
+        else if parse_flag_val(args, mut i, "--wal-sync") is .Some(v) { sync_pol = parse_sync_policy(v)? }
+        else if parse_flag_val(args, mut i, "-wal-sync") is .Some(v) { sync_pol = parse_sync_policy(v)? }
+        else if parse_flag_val(args, mut i, "--wal-compress") is .Some(v) { wal_comp = parse_wal_comp(v)? }
+        else if parse_flag_val(args, mut i, "-wal-compress") is .Some(v) { wal_comp = parse_wal_comp(v)? }
+        else if parse_flag_val(args, mut i, "--cache-refs") is .Some(v) { cache_refs = v != "false" && v != "0" }
+        else if parse_flag_val(args, mut i, "-cache-refs") is .Some(v) { cache_refs = v != "false" && v != "0" }
+        else if parse_flag_val(args, mut i, "--out-json") is .Some(v) { out_json = move v }
+        else if parse_flag_val(args, mut i, "-out-json") is .Some(v) { out_json = move v }
+        else if parse_flag_val(args, mut i, "--verify-query-out") is .Some(v) { verify_query_out = move v }
+        i += 1u64
+    }
+    if workers < 1u64 { workers = 1u64 }
+
+    let wal_dir = std.path.join(db_dir, "wal")
+    if std.sys.Fs.exists(db_dir)? {
+        std.sys.Fs.remove_tree(db_dir)?
+    }
+    std.sys.Fs.make_dir_all(wal_dir)?
+
+    let wcfg = tsdb.wal.WalConfig {
+        segment_size: tsdb.wal.DEFAULT_SEGMENT_SIZE
+        sync: sync_pol
+        compression: wal_comp
+    }
+
+    // Parse header first to pre-size the SINGLE unified 64-stripe Head cleanly.
+    let rmap0 = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(data_path))?
+    let parsed0 = try { parse_dataset_meta(rmap0.view_of(), false)? } catch {
+        e => { close_read_map_quiet(move rmap0); fail e }
+    }
+    close_read_map_quiet(move rmap0)
+    let hdr = parsed0.header
+
+    let head = tsdb.striped.UnifiedHead.with_capacity(hdr.num_series.to_u64(), tsdb.xor.DEFAULT_SAMPLES_PER_CHUNK)
+    defer tsdb.striped.UnifiedHead.close(move head)
+
+    let outs: Vec<IngestWorkerOut> = Vec.with_capacity(workers)
+    let elapsed_ns: u64 = 0u64
+    let steady_mem = ProcMem { vm_rss_kib: 0u64, vm_hwm_kib: 0u64, vm_rss_mib: 0.0, vm_hwm_mib: 0.0 }
+
+    {
+        let rmap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(data_path))?
+        defer close_read_map_quiet(move rmap)
+        let raw_ds: [u8] = rmap.view_of()
+        let parsed = parse_dataset_meta(raw_ds, true)?
+
+        let wal = tsdb.wal.Wal.open(wal_dir, wcfg)?
+        let batch_per_worker: u64 = hdr.batch_size.to_u64() / workers
+        if batch_per_worker < 1u64 { batch_per_worker = 1u64 }
+
+        let wal_mu = std.sync.Mutex.new(move wal)
+
+        let t0: u64 = std.perf.now_ns()
+        run_unified_workers_rec(
+            0u64,
+            workers,
+            raw_ds,
+            parsed.series_offs.view_of(),
+            parsed.series_byte_lens.view_of(),
+            parsed.series_nlbls.view_of(),
+            hdr,
+            batch_per_worker,
+            cache_refs,
+            wal_comp,
+            head,
+            wal_mu,
+            mut outs,
+        )
+        elapsed_ns = std.perf.now_ns() - t0
+        steady_mem = read_proc_mem()
+
+        let wal_done = std.sync.Mutex.into_inner(move wal_mu)
+        tsdb.wal.Wal.close(move wal_done)?
+    }
+
+    // Input dataset mmap & series_offs are now unmapped/freed while the SINGLE unified `head` remains LIVE!
+    let _ = std.mem.trim_heap()
+    let tsdb_only_mem = read_proc_mem()
+
+    // Optional live post-ingest query verification directly against the unified Head in-process!
+    if verify_query_out != "" {
+        let qrep = run_canonical_query_suite(
+            head,
+            hdr,
+            parsed0.series0_names.view_of(),
+            parsed0.series0_values.view_of(),
+            1u64,
+            wal_comp,
+        )
+        write_json_out(verify_query_out, std.json.encode_pretty(qrep))?
+    }
+
+    let hst = head.stats()
+    let all_lat_ns: Vec<u64> = []
+    let wi: u64 = 0u64
+    while wi < outs.len() {
+        if outs[wi].failed {
+            fail CliError.BadDataset { msg: "ingest worker encountered I/O or decode failure" }
+        }
+        let li: u64 = 0u64
+        while li < outs[wi].lat_ns.len() {
+            all_lat_ns.push(outs[wi].lat_ns[li])
+            li += 1u64
+        }
+        wi += 1u64
+    }
+    all_lat_ns.sort()
+
+    let wal_bytes: u64 = tsdb.wal.dir_size_bytes(wal_dir)?
+    let total_samples: u64 = hdr.num_series.to_u64() * hdr.num_scrapes.to_u64()
+    let elapsed_ms: f64 = elapsed_ns.to_f64() / 1_000_000.0
+    let elapsed_s: f64 = elapsed_ns.to_f64() / 1_000_000_000.0
+    let sps: f64 = if elapsed_s > 0.0 { total_samples.to_f64() / elapsed_s } else { 0.0 }
+
+    let rep = IngestReport {
+        engine: "tsdb-blood"
+        blood_version: "0.0.22"
+        head_mode: "unified-64-stripe"
+        workers: workers
+        cache_refs: cache_refs
+        wal_sync: sync_policy_name(sync_pol)
+        wal_compression: wal_comp_name(wal_comp)
+        num_series: hdr.num_series
+        num_scrapes: hdr.num_scrapes
+        batch_size: hdr.batch_size
+        total_samples: total_samples
+        elapsed_ms: elapsed_ms
+        samples_per_sec: sps
+        num_commits: all_lat_ns.len()
+        commit_p50_us: percentile_ns_to_us(all_lat_ns.view_of(), 50u64, 100u64)
+        commit_p95_us: percentile_ns_to_us(all_lat_ns.view_of(), 95u64, 100u64)
+        commit_p99_us: percentile_ns_to_us(all_lat_ns.view_of(), 99u64, 100u64)
+        commit_p999_us: percentile_ns_to_us(all_lat_ns.view_of(), 999u64, 1000u64)
+        commit_max_us: percentile_ns_to_us(all_lat_ns.view_of(), 100u64, 100u64)
+        head_num_series: hst.num_series
+        wal_bytes: wal_bytes
+        steady_mem: steady_mem
+        tsdb_only_mem: tsdb_only_mem
+    }
+    let json_s = std.json.encode_pretty(rep)
+    write_json_out(out_json, json_s)?
+}
+
+pub fn cmd_replay(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, tsdb.wal.WalError, CliError } {
+    let db_dir: str = "tsdb_data"
+    let wal_comp = tsdb.wal.WalCompression.None
+    let est_series: u64 = 1024u64
+    let out_json: str = "-"
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        if parse_flag_val(args, mut i, "--db") is .Some(v) { db_dir = move v }
+        else if parse_flag_val(args, mut i, "-db") is .Some(v) { db_dir = move v }
+        else if parse_flag_val(args, mut i, "--wal-compress") is .Some(v) { wal_comp = parse_wal_comp(v)? }
+        else if parse_flag_val(args, mut i, "-wal-compress") is .Some(v) { wal_comp = parse_wal_comp(v)? }
+        else if parse_flag_val(args, mut i, "--est-series") is .Some(v) {
+            est_series = try { std.num.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => 1024u64 }
+        }
+        else if parse_flag_val(args, mut i, "--out-json") is .Some(v) { out_json = move v }
+        else if parse_flag_val(args, mut i, "-out-json") is .Some(v) { out_json = move v }
+        i += 1u64
+    }
+
+    let wal_dir = std.path.join(db_dir, "wal")
+    let wal_bytes: u64 = tsdb.wal.dir_size_bytes(wal_dir)?
+    if est_series == 1024u64 && wal_bytes > 1_048_576u64 {
+        let auto_est: u64 = wal_bytes / 380u64
+        est_series = if auto_est > 1_000_000u64 { 1_000_000u64 } else { auto_est }
+    }
+    let wcfg = tsdb.wal.WalConfig {
+        segment_size: tsdb.wal.DEFAULT_SEGMENT_SIZE
+        sync: tsdb.wal.SyncPolicy.None
+        compression: wal_comp
+    }
+
+    let t0: u64 = std.perf.now_ns()
+    let (head, wal, stats) = tsdb.striped.open_and_replay_parallel(
+        wal_dir,
+        wcfg,
+        est_series,
+        tsdb.xor.DEFAULT_SAMPLES_PER_CHUNK,
+    )?
+    let elapsed_ns: u64 = std.perf.now_ns() - t0
+    defer tsdb.striped.UnifiedHead.close(move head)
+
+    let _ = std.mem.trim_heap()
+    let post_mem = read_proc_mem()
+    let hst = head.stats()
+    tsdb.wal.Wal.close(move wal)?
+
+    let rep = ReplayReport {
+        engine: "tsdb-blood"
+        blood_version: "0.0.22"
+        head_mode: "unified-64-stripe"
+        replay_workers: tsdb.striped.REPLAY_SHARD_WORKERS
+        wal_compression: wal_comp_name(wal_comp)
+        wal_bytes: wal_bytes
+        replay_elapsed_ms: elapsed_ns.to_f64() / 1_000_000.0
+        recovered_series: hst.num_series
+        recovered_samples: hst.total_samples
+        torn_bytes_truncated: stats.torn_bytes_truncated
+        post_replay_mem: post_mem
+    }
+    let json_s = std.json.encode_pretty(rep)
+    write_json_out(out_json, json_s)?
+}
+
+pub fn cmd_query(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, tsdb.wal.WalError, CliError } {
+    let db_dir: str = "tsdb_data"
+    let data_path: str = "prom_dataset.bin"
+    let iters: u64 = 5u64
+    let wal_comp = tsdb.wal.WalCompression.None
+    let out_json: str = "-"
+    let golden_path: str = ""
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        if parse_flag_val(args, mut i, "--db") is .Some(v) { db_dir = move v }
+        else if parse_flag_val(args, mut i, "-db") is .Some(v) { db_dir = move v }
+        else if parse_flag_val(args, mut i, "--data") is .Some(v) { data_path = move v }
+        else if parse_flag_val(args, mut i, "-data") is .Some(v) { data_path = move v }
+        else if parse_flag_val(args, mut i, "--iters") is .Some(v) {
+            iters = try { std.num.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => 5u64 }
+        }
+        else if parse_flag_val(args, mut i, "-iters") is .Some(v) {
+            iters = try { std.num.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => 5u64 }
+        }
+        else if parse_flag_val(args, mut i, "--wal-compress") is .Some(v) { wal_comp = parse_wal_comp(v)? }
+        else if parse_flag_val(args, mut i, "-wal-compress") is .Some(v) { wal_comp = parse_wal_comp(v)? }
+        else if parse_flag_val(args, mut i, "--out-json") is .Some(v) { out_json = move v }
+        else if parse_flag_val(args, mut i, "-out-json") is .Some(v) { out_json = move v }
+        else if parse_flag_val(args, mut i, "--golden") is .Some(v) { golden_path = move v }
+        else if parse_flag_val(args, mut i, "-golden") is .Some(v) { golden_path = move v }
+        i += 1u64
+    }
+    if iters < 1u64 { iters = 1u64 }
+
+    let rmap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(data_path))?
+    let parsed = try { parse_dataset_meta(rmap.view_of(), false)? } catch {
+        e => {
+            close_read_map_quiet(move rmap)
+            fail e
+        }
+    }
+    close_read_map_quiet(move rmap)
+
+    let hdr = parsed.header
+    let wal_dir = std.path.join(db_dir, "wal")
+    let wcfg = tsdb.wal.WalConfig {
+        segment_size: tsdb.wal.DEFAULT_SEGMENT_SIZE
+        sync: tsdb.wal.SyncPolicy.None
+        compression: wal_comp
+    }
+    let (head, wal, _) = tsdb.striped.open_and_replay_parallel(
+        wal_dir,
+        wcfg,
+        hdr.num_series.to_u64(),
+        tsdb.xor.DEFAULT_SAMPLES_PER_CHUNK,
+    )?
+    defer tsdb.striped.UnifiedHead.close(move head)
+    defer tsdb.wal.Wal.close_quiet(move wal)
+
+    let _ = std.mem.trim_heap()
+    let rep = run_canonical_query_suite(
+        head,
+        hdr,
+        parsed.series0_names.view_of(),
+        parsed.series0_values.view_of(),
+        iters,
+        wal_comp,
+    )
+    let json_s = std.json.encode_pretty(rep)
+    write_json_out(out_json, json_s)?
+    if golden_path != "" {
+        write_json_out(golden_path, json_s)?
+    }
+}
+
+priv fn push_gxor_chunk(mut out: std.bytes.Bytes, chunk_bytes: [u8], ts_list: [i64], val_list: [f64]) {
+    out.push_u32_le(chunk_bytes.len().to_u32())
+    out.push_bytes(chunk_bytes)
+    out.push_u32_le(ts_list.len().to_u32())
+    let i: u64 = 0u64
+    while i < ts_list.len() {
+        out.push_u64_le(ts_list[i].to_u64())
+        out.push_u64_le(std.f64.to_bits(val_list[i]))
+        i += 1u64
+    }
+}
+
+/// Exports `GXOR0001` binary chunks (both from `PTSDB001` dataset AND synthetic corner-case chunks
+/// covering all 5 DoD buckets, negative `t0`, leading-zero clamping, and `sigbits == 64` wrap)
+/// for direct bit-exact verification via Go `bench_prom_tsdb verify-gorilla`.
+pub fn cmd_export_gorilla(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, CliError } {
+    let data_path: str = ""
+    let out_path: str = "blood_xor_chunks.bin"
+    let max_series: u64 = 64u64
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        if parse_flag_val(args, mut i, "--data") is .Some(v) { data_path = move v }
+        else if parse_flag_val(args, mut i, "-data") is .Some(v) { data_path = move v }
+        else if parse_flag_val(args, mut i, "--out") is .Some(v) { out_path = move v }
+        else if parse_flag_val(args, mut i, "-out") is .Some(v) { out_path = move v }
+        else if parse_flag_val(args, mut i, "--max-series") is .Some(v) {
+            max_series = try { std.num.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => 64u64 }
+        }
+        i += 1u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    out.push_bytes(GXOR_MAGIC)
+    out.push_u32_le(0u32)
+    let num_chunks: u32 = 0u32
+
+    {
+        let c = tsdb.xor.XorChunk.new()
+        let ts_l: Vec<i64> = []
+        let va_l: Vec<f64> = []
+        let t0: i64 = 1_700_000_000_000i64
+        for k in 0u64..120u64 {
+            let t = t0 + (k * 15_000u64).to_i64()
+            let v = 100.0 + k.to_f64() * 0.25
+            c.append(t, v)
+            ts_l.push(t)
+            va_l.push(v)
+        }
+        push_gxor_chunk(mut out, c.bytes_view(), ts_l.view_of(), va_l.view_of())
+        num_chunks += 1u32
+    }
+
+    {
+        let dods: [i64; 14] = [
+            0i64, 1i64, -1i64, 8192i64, -8191i64, 8193i64, -8192i64,
+            65536i64, -65535i64, 524288i64, -524287i64, 524289i64, -524288i64, 0i64,
+        ]
+        let c = tsdb.xor.XorChunk.new()
+        let ts_l: Vec<i64> = []
+        let va_l: Vec<f64> = []
+        let t: i64 = -42i64
+        let td: i64 = 1_000_000i64
+        c.append(t, 0.0); ts_l.push(t); va_l.push(0.0)
+        t += td
+        c.append(t, -0.0); ts_l.push(t); va_l.push(-0.0)
+        let k: u64 = 0u64
+        while k < 14u64 {
+            td = td + dods[k]
+            t = t + td
+            let v: f64 = if k == 0u64 { -0.0 }
+                else if k == 1u64 { std.f64.from_bits(0xFFFF_FFFF_FFFF_FFFFu64 ^ std.f64.to_bits(-0.0)) }
+                else if k == 2u64 { std.f64.from_bits(std.f64.to_bits(va_l[va_l.len() - 1u64]) ^ 1u64) }
+                else if k == 3u64 { std.f64.INFINITY }
+                else if k == 4u64 { std.f64.NEG_INFINITY }
+                else if k == 5u64 { std.f64.from_bits(1u64) }
+                else { (k.to_f64() + 1.0) * 3.141592653589793 - 10.0 }
+            c.append(t, v)
+            ts_l.push(t)
+            va_l.push(v)
+            k += 1u64
+        }
+        push_gxor_chunk(mut out, c.bytes_view(), ts_l.view_of(), va_l.view_of())
+        num_chunks += 1u32
+    }
+
+    if data_path != "" {
+        let rmap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(data_path))?
+        defer close_read_map_quiet(move rmap)
+        let raw_ds: [u8] = rmap.view_of()
+        let parsed = parse_dataset_meta(raw_ds, true)?
+        let hdr = parsed.header
+        let ns: u64 = hdr.num_series.to_u64()
+        let nt: u64 = hdr.num_scrapes.to_u64()
+        let export_s: u64 = if max_series < ns { max_series } else { ns }
+
+        let s: u64 = 0u64
+        while s < export_s {
+            let head = tsdb.head.Head.with_capacity(4u64, tsdb.xor.DEFAULT_SAMPLES_PER_CHUNK)
+            let spos: u64 = parsed.series_offs[s]
+            let nlbl: u64 = parsed.series_nlbls[s].to_u64()
+            let _ = head.get_or_create_series_binary(raw_ds, nlbl, true, mut spos)
+
+            let ts_all: Vec<i64> = Vec.with_capacity(nt)
+            let va_all: Vec<f64> = Vec.with_capacity(nt)
+            let t: u64 = 0u64
+            while t < nt {
+                let rec_off: u64 = hdr.samples_off + (t * ns + s) * 24u64
+                let ts_ms: i64 = std.bytes.load_i64_le(raw_ds, rec_off + 8u64)
+                let val: f64 = std.f64.from_bits(std.bytes.load_u64_le(raw_ds, rec_off + 16u64))
+                let _ = head.append_sample_direct(0u32, ts_ms, val)
+                ts_all.push(ts_ms)
+                va_all.push(val)
+                t += 1u64
+            }
+
+            let chunks = head.copy_series_chunks(0u32)
+            let offset: u64 = 0u64
+            let ci: u64 = 0u64
+            while ci < chunks.len() {
+                let cb: [u8] = chunks[ci].view_of()
+                let cnt: u64 = std.bytes.load_u16_be(cb, 0u64).to_u64()
+                push_gxor_chunk(
+                    mut out,
+                    cb,
+                    ts_all.view_of()[offset..(offset + cnt)],
+                    va_all.view_of()[offset..(offset + cnt)],
+                )
+                offset += cnt
+                num_chunks += 1u32
+                ci += 1u64
+            }
+            s += 1u64
+        }
+    }
+
+    out.put_u32_le(8u64, num_chunks)
+    std.sys.Fs.write(out_path, out.into_vec())?
+    std.sys.Stdio.write_out("exported $num_chunks GXOR0001 chunks to $out_path\n")?
+}

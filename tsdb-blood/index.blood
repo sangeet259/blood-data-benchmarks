@@ -1,0 +1,830 @@
+namespace tsdb.index
+
+// Ultra-compact zero-GC symbol interner, inverted label posting index,
+// and AVX2/u32x8 SIMD-accelerated sorted posting-list set operations.
+
+pub const EMPTY_SLOT: u32 = 0xFFFF_FFFFu32
+pub const SYM_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15u64
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LabelPair {
+    pub packed: u64
+}
+
+@inline
+@overflow(wrap)
+pub fn pack_pair(name_id: u32, val_id: u32) -> u64 {
+    (name_id.to_u64() << 32u64) | val_id.to_u64()
+}
+
+@inline
+@overflow(wrap)
+pub fn pair_name_id(packed: u64) -> u32 {
+    (packed >> 32u64).to_u32()
+}
+
+@inline
+@overflow(wrap)
+pub fn pair_val_id(packed: u64) -> u32 {
+    (packed & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Owned label pair used at external API boundaries.
+@derive(Eq, Show)
+pub struct Label {
+    pub name: str
+    pub value: str
+}
+
+/// Flat-pool string interner: stores all symbol bytes in one contiguous `Bytes` buffer
+/// with open-addressed linear-probing lookup (zero per-string heap allocations).
+pub struct SymTable {
+    pub pool: std.bytes.Bytes
+    pub offs: Vec<u32>
+    pub lens: Vec<u32>
+    pub hashes: Vec<u64>
+    pub table: Vec<u32>
+    pub mask: u64
+}
+
+pub fn SymTable.with_capacity(init_syms: u64) -> SymTable {
+    let cap: u64 = 64u64
+    let want: u64 = init_syms * 2u64
+    while cap < want {
+        cap = cap * 2u64
+    }
+    SymTable {
+        pool: std.bytes.Bytes.with_capacity(init_syms * 16u64)
+        offs: Vec.with_capacity(init_syms)
+        lens: Vec.with_capacity(init_syms)
+        hashes: Vec.with_capacity(init_syms)
+        table: Vec.filled(cap, EMPTY_SLOT)
+        mask: cap - 1u64
+    }
+}
+
+pub fn SymTable.new() -> SymTable {
+    SymTable.with_capacity(1024u64)
+}
+
+@inline
+pub fn SymTable.len(st: SymTable) -> u64 {
+    st.offs.len()
+}
+
+@inline
+@overflow(wrap)
+pub fn SymTable.get_bytes(st: SymTable, id: u32) -> [u8] {
+    let idx: u64 = id.to_u64()
+    let off: u64 = st.offs[idx].to_u64()
+    let ln: u64 = st.lens[idx].to_u64()
+    st.pool.view_range(off, off + ln)
+}
+
+@overflow(wrap)
+priv fn sym_rehash(mut st: SymTable, new_cap: u64) {
+    let new_table: Vec<u32> = Vec.filled(new_cap, EMPTY_SLOT)
+    let new_mask: u64 = new_cap - 1u64
+    let n: u64 = st.hashes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let h: u64 = st.hashes[i]
+        let slot: u64 = h & new_mask
+        while new_table[slot] != EMPTY_SLOT {
+            slot = (slot + 1u64) & new_mask
+        }
+        new_table[slot] = i.to_u32()
+        i += 1u64
+    }
+    st.table = move new_table
+    st.mask = new_mask
+}
+
+/// Looks up `bytes` without inserting. Returns `Option.None` if absent.
+@overflow(wrap)
+pub fn SymTable.lookup_bytes(st: SymTable, bytes: [u8]) -> Option<u32> {
+    let h: u64 = std.hash.wyhash(bytes, SYM_HASH_SEED)
+    let mask: u64 = st.mask
+    let slot: u64 = h & mask
+    let pool_view: [u8] = st.pool.view_of()
+    let blen: u64 = bytes.len()
+    loop {
+        let id: u32 = st.table[slot]
+        if id == EMPTY_SLOT {
+            return .None
+        }
+        let idx: u64 = id.to_u64()
+        if st.hashes[idx] == h && st.lens[idx].to_u64() == blen {
+            let off: u64 = st.offs[idx].to_u64()
+            if std.bytes.eq(pool_view[off..(off + blen)], bytes) {
+                return .Some(id)
+            }
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+/// Interns `bytes` into `st`, returning its stable `u32` symbol ID.
+@overflow(wrap)
+pub fn SymTable.intern_bytes(mut st: SymTable, bytes: [u8]) -> u32 {
+    let cur_n: u64 = st.offs.len()
+    if (cur_n + 1u64) * 10u64 >= st.table.len() * 7u64 {
+        sym_rehash(mut st, st.table.len() * 2u64)
+    }
+    let h: u64 = std.hash.wyhash(bytes, SYM_HASH_SEED)
+    let mask: u64 = st.mask
+    let slot: u64 = h & mask
+    let blen: u64 = bytes.len()
+    loop {
+        let id: u32 = st.table[slot]
+        if id == EMPTY_SLOT {
+            let new_id: u32 = cur_n.to_u32()
+            let off: u32 = st.pool.len().to_u32()
+            st.pool.push_bytes(bytes)
+            st.offs.push(off)
+            st.lens.push(blen.to_u32())
+            st.hashes.push(h)
+            st.table[slot] = new_id
+            return new_id
+        }
+        let idx: u64 = id.to_u64()
+        if st.hashes[idx] == h && st.lens[idx].to_u64() == blen {
+            let off: u64 = st.offs[idx].to_u64()
+            let cand: [u8] = st.pool.view_range(off, off + blen)
+            if std.bytes.eq(cand, bytes) {
+                return id
+            }
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+/// Open-addressed map from `u64` key (e.g., packed `(name_id, val_id)`) to `u32` value.
+pub struct U64Map {
+    pub keys: Vec<u64>
+    pub vals: Vec<u32>
+    pub used: Vec<u8>
+    pub count: u64
+    pub mask: u64
+}
+
+pub fn U64Map.with_capacity(init_entries: u64) -> U64Map {
+    let cap: u64 = 64u64
+    let want: u64 = init_entries * 2u64
+    while cap < want {
+        cap = cap * 2u64
+    }
+    U64Map {
+        keys: Vec.filled(cap, 0u64)
+        vals: Vec.filled(cap, EMPTY_SLOT)
+        used: Vec.filled(cap, 0u8)
+        count: 0u64
+        mask: cap - 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_u64(k: u64) -> u64 {
+    let x: u64 = k ^ (k >> 30u64)
+    x = x * 0xbf58_476d_1ce4_e5b9u64
+    x = x ^ (x >> 27u64)
+    x = x * 0x94d0_49bb_1331_11ebu64
+    x ^ (x >> 31u64)
+}
+
+@overflow(wrap)
+priv fn u64map_rehash(mut m: U64Map, new_cap: u64) {
+    let nkeys: Vec<u64> = Vec.filled(new_cap, 0u64)
+    let nvals: Vec<u32> = Vec.filled(new_cap, EMPTY_SLOT)
+    let nused: Vec<u8> = Vec.filled(new_cap, 0u8)
+    let nmask: u64 = new_cap - 1u64
+    let old_cap: u64 = m.keys.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        if m.used[i] != 0u8 {
+            let k: u64 = m.keys[i]
+            let v: u32 = m.vals[i]
+            let slot: u64 = hash_u64(k) & nmask
+            while nused[slot] != 0u8 {
+                slot = (slot + 1u64) & nmask
+            }
+            nkeys[slot] = k
+            nvals[slot] = v
+            nused[slot] = 1u8
+        }
+        i += 1u64
+    }
+    m.keys = move nkeys
+    m.vals = move nvals
+    m.used = move nused
+    m.mask = nmask
+}
+
+@inline
+@overflow(wrap)
+pub fn U64Map.get(m: U64Map, key: u64) -> Option<u32> {
+    let mask: u64 = m.mask
+    let slot: u64 = hash_u64(key) & mask
+    loop {
+        if m.used[slot] == 0u8 {
+            return .None
+        }
+        if m.keys[slot] == key {
+            return .Some(m.vals[slot])
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+@overflow(wrap)
+pub fn U64Map.insert(mut m: U64Map, key: u64, val: u32) {
+    if (m.count + 1u64) * 10u64 >= m.keys.len() * 7u64 {
+        u64map_rehash(mut m, m.keys.len() * 2u64)
+    }
+    let mask: u64 = m.mask
+    let slot: u64 = hash_u64(key) & mask
+    loop {
+        if m.used[slot] == 0u8 {
+            m.keys[slot] = key
+            m.vals[slot] = val
+            m.used[slot] = 1u8
+            m.count += 1u64
+            return
+        }
+        if m.keys[slot] == key {
+            m.vals[slot] = val
+            return
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+/// Label matcher for inverted index queries (including full runtime `pkg/regex` support).
+pub enum Matcher {
+    Eq { name: str, value: str }
+    Neq { name: str, value: str }
+    Regex { name: str, pattern: str }
+    NotRegex { name: str, pattern: str }
+}
+
+/// Inverted posting index: maps `(name_id, val_id)` -> sorted `Vec<u32>` of `series_ref`s,
+/// plus `name_id` -> `Vec<u32>` of known `val_id`s for regex / negated matchers.
+/// Uses O(1) append + per-list `dirty` flag so concurrent multi-stripe inserts stay strictly O(1)
+/// and lists are sorted/deduped lazily via `ensure_sorted()` before queries.
+pub struct Postings {
+    pub pair_to_list: U64Map
+    pub lists: Vec<Vec<u32>>
+    pub dirty: Vec<u8>
+    pub any_dirty: bool
+    pub name_to_vals: U64Map
+    pub name_val_lists: Vec<Vec<u32>>
+}
+
+pub fn Postings.with_capacity(est_pairs: u64) -> Postings {
+    Postings {
+        pair_to_list: U64Map.with_capacity(est_pairs)
+        lists: Vec.with_capacity(est_pairs)
+        dirty: Vec.with_capacity(est_pairs)
+        any_dirty: false
+        name_to_vals: U64Map.with_capacity(128u64)
+        name_val_lists: Vec.with_capacity(128u64)
+    }
+}
+
+pub fn Postings.new() -> Postings {
+    Postings.with_capacity(4096u64)
+}
+
+pub const SINGLETON_BIT: u32 = 0x8000_0000u32
+pub const SINGLETON_MASK: u32 = 0x7FFF_FFFFu32
+
+/// Sorts and deduplicates any posting lists that received out-of-order multi-stripe inserts.
+@overflow(wrap)
+pub fn Postings.ensure_sorted(mut p: Postings) {
+    if !p.any_dirty { return }
+    let n: u64 = p.lists.len()
+    let i: u64 = 0u64
+    while i < n {
+        if p.dirty[i] != 0u8 {
+            p.lists[i].sort()
+            // In-place dedup on sorted list.
+            let ln: u64 = p.lists[i].len()
+            if ln > 1u64 {
+                let w: u64 = 1u64
+                let r: u64 = 1u64
+                while r < ln {
+                    if p.lists[i][r] != p.lists[i][w - 1u64] {
+                        p.lists[i][w] = p.lists[i][r]
+                        w += 1u64
+                    }
+                    r += 1u64
+                }
+                p.lists[i].truncate(w)
+            }
+            p.dirty[i] = 0u8
+        }
+        i += 1u64
+    }
+    p.any_dirty = false
+}
+
+/// Registers `series_ref` for all `pairs` in strictly O(1) amortized time per label.
+/// Singleton `(name, value)` pairs (e.g. unique `instance` labels) are stored INLINE inside
+/// `pair_to_list` (`series_ref | SINGLETON_BIT`) with zero `Vec<u32>` heap allocation!
+@overflow(wrap)
+pub fn Postings.add_series(mut p: Postings, series_ref: u32, pairs: [u64]) {
+    let i: u64 = 0u64
+    let n: u64 = pairs.len()
+    while i < n {
+        let pair: u64 = pairs[i]
+        if p.pair_to_list.get(pair) is .Some(raw_val) {
+            if (raw_val & SINGLETON_BIT) != 0u32 {
+                let first_ref: u32 = raw_val & SINGLETON_MASK
+                if first_ref != series_ref {
+                    let list_idx: u32 = p.lists.len().to_u32()
+                    let v: Vec<u32> = Vec.with_capacity(4u64)
+                    if first_ref < series_ref {
+                        v.push(first_ref)
+                        v.push(series_ref)
+                    } else {
+                        v.push(series_ref)
+                        v.push(first_ref)
+                    }
+                    p.lists.push(move v)
+                    p.dirty.push(0u8)
+                    p.pair_to_list.insert(pair, list_idx)
+                }
+            } else {
+                let lidx: u64 = raw_val.to_u64()
+                let ln: u64 = p.lists[lidx].len()
+                if ln > 0u64 {
+                    let last: u32 = p.lists[lidx][ln - 1u64]
+                    if series_ref == last {
+                        i += 1u64
+                        continue
+                    }
+                    if series_ref < last {
+                        p.dirty[lidx] = 1u8
+                        p.any_dirty = true
+                    }
+                }
+                p.lists[lidx].push(series_ref)
+            }
+        } else {
+            // Store first occurrence inline (0 heap allocations!).
+            p.pair_to_list.insert(pair, series_ref | SINGLETON_BIT)
+
+            // Also record val_id under name_id for regex/negated queries.
+            let nid: u64 = pair_name_id(pair).to_u64()
+            let vid: u32 = pair_val_id(pair)
+            if p.name_to_vals.get(nid) is .Some(vlist_idx) {
+                p.name_val_lists[vlist_idx.to_u64()].push(vid)
+            } else {
+                let vlist_idx: u32 = p.name_val_lists.len().to_u32()
+                let vals: Vec<u32> = Vec.with_capacity(8u64)
+                vals.push(vid)
+                p.name_val_lists.push(move vals)
+                p.name_to_vals.insert(nid, vlist_idx)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Returns borrowed sorted posting slice for `(name_id, val_id)` if it is a multi-series list.
+pub fn Postings.get_list_view(p: Postings, pair: u64) -> Option<view Vec<u32>> {
+    if p.pair_to_list.get(pair) is .Some(raw_val) {
+        if (raw_val & SINGLETON_BIT) == 0u32 {
+            return p.lists.get_view(raw_val.to_u64())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// SIMD-accelerated sorted `u32` posting-list set operations
+// ============================================================================
+
+/// Galloping binary search for `target` in sorted `xs[start..len]` with AVX2 `u32x8`
+/// terminal scan. Returns `(found, next_pos)` where `next_pos` is the first index `>= target`.
+@inline
+@overflow(wrap)
+priv fn gallop_find_simd(xs: [u32], start: u64, target: u32) -> (bool, u64) {
+    let n: u64 = xs.len()
+    if start >= n { return (false, n) }
+    if xs[start] >= target {
+        return (xs[start] == target, start)
+    }
+    let lo: u64 = start
+    let step: u64 = 1u64
+    let hi: u64 = start + 1u64
+    while hi < n && xs[hi] < target {
+        lo = hi
+        step = step << 1u64
+        if step > n - lo {
+            hi = n
+        } else {
+            hi = lo + step
+        }
+    }
+    if hi > n { hi = n }
+
+    while hi - lo >= 8u64 {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if xs[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+
+    if n >= 8u64 && lo <= n - 8u64 {
+        let v = std.simd.u32x8.load_slice(xs, lo)
+        let needle = std.simd.u32x8.splat(target)
+        let eq_mask: u32 = std.simd.boolx8.bitmask(v == needle)
+        if eq_mask != 0u32 {
+            let idx: u64 = lo + eq_mask.trailing_zeros().to_u64()
+            return (true, idx)
+        }
+        let lt_mask: u32 = std.simd.boolx8.bitmask(v < needle)
+        let adv: u64 = lt_mask.popcount().to_u64()
+        return (false, lo + adv)
+    }
+
+    while lo <= hi && lo < n && xs[lo] < target {
+        lo += 1u64
+    }
+    if lo < n && xs[lo] == target {
+        return (true, lo)
+    }
+    (false, lo)
+}
+
+/// Intersects two strictly ascending `u32` slices into `out` (appends matches; caller may `.clear()`).
+/// Automatically selects galloping+SIMD for skewed cardinalities and 8-wide AVX2 block-scanning
+/// for balanced cardinalities.
+@inline(never)
+@overflow(wrap)
+pub fn intersect_sorted_u32_into(a_in: [u32], b_in: [u32], mut out: Vec<u32>) {
+    let a: [u32] = if a_in.len() <= b_in.len() { a_in } else { b_in }
+    let b: [u32] = if a_in.len() <= b_in.len() { b_in } else { a_in }
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    if na == 0u64 || nb == 0u64 { return }
+    if na > (1u64 << 60) || nb > (1u64 << 60) { return }
+    if a[na - 1u64] < b[0u64] || b[nb - 1u64] < a[0u64] { return }
+
+    if nb >= na * 8u64 {
+        let ia: u64 = 0u64
+        let ib: u64 = 0u64
+        while ia < na && ib < nb {
+            let target: u32 = a[ia]
+            let (hit, pos) = gallop_find_simd(b, ib, target)
+            if hit {
+                out.push(target)
+                ib = pos + 1u64
+            } else {
+                ib = pos
+            }
+            ia += 1u64
+        }
+        return
+    }
+
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    if nb >= 8u64 {
+        let nb_safe: u64 = nb - 8u64
+        while ia < na && ib <= nb_safe {
+            let av: u32 = a[ia]
+            let b_max: u32 = b[ib + 7u64]
+            if av > b_max {
+                ib += 8u64
+            } else if av < b[ib] {
+                ia += 1u64
+            } else {
+                let bv = std.simd.u32x8.load_slice(b, ib)
+                let av_vec = std.simd.u32x8.splat(av)
+                let eq_mask: u32 = std.simd.boolx8.bitmask(bv == av_vec)
+                if eq_mask != 0u32 {
+                    out.push(av)
+                }
+                if av == b_max {
+                    ib += 8u64
+                }
+                ia += 1u64
+            }
+        }
+    }
+
+    while ia < na && ib < nb {
+        let av: u32 = a[ia]
+        let bv: u32 = b[ib]
+        if av == bv {
+            out.push(av)
+            ia += 1u64
+            ib += 1u64
+        } else if av < bv {
+            ia += 1u64
+        } else {
+            ib += 1u64
+        }
+    }
+}
+
+pub fn intersect_sorted_u32(a: [u32], b: [u32]) -> Vec<u32> {
+    let cap: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let out: Vec<u32> = Vec.with_capacity(cap)
+    intersect_sorted_u32_into(a, b, mut out)
+    out
+}
+
+/// Set difference `a \ b` of two strictly ascending `u32` slices into `out`.
+@overflow(wrap)
+pub fn difference_sorted_u32_into(a: [u32], b: [u32], mut out: Vec<u32>) {
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    while ia < na && ib < nb {
+        let av: u32 = a[ia]
+        let bv: u32 = b[ib]
+        if av < bv {
+            out.push(av)
+            ia += 1u64
+        } else if bv < av {
+            ib += 1u64
+        } else {
+            ia += 1u64
+            ib += 1u64
+        }
+    }
+    while ia < na { out.push(a[ia]); ia += 1u64 }
+}
+
+@inline
+@overflow(wrap)
+priv fn posting_entry_len(postings: Postings, raw_val: u32) -> u64 {
+    if (raw_val & SINGLETON_BIT) != 0u32 {
+        1u64
+    } else {
+        postings.lists[raw_val.to_u64()].len()
+    }
+}
+
+/// Compiles a Prometheus-anchored runtime regex `^(?:<pattern>)$` via `pkg/regex`
+/// and collects all matching posting lists for `name` (disjoint values -> single append + sort).
+priv fn eval_regex_label(
+    syms: SymTable,
+    postings: Postings,
+    name: str,
+    pattern: str,
+) -> Vec<u32> {
+    let nid: u32 = if syms.lookup_bytes(name) is .Some(x) { x } else { return [] }
+    let vl_idx: u32 = if postings.name_to_vals.get(nid.to_u64()) is .Some(x) { x } else { return [] }
+    let anchored = "^(?:$pattern)$"
+    let compiled = try regex.Matcher.compile(anchored, regex.CompileOptions {})
+    let re = if compiled is .Ok(m) { m } else { return [] }
+    let scratch = re.scratch()
+
+    let vids: [u32] = postings.name_val_lists[vl_idx.to_u64()].view_of()
+    let matched_raws: Vec<u32> = []
+    let total_est: u64 = 0u64
+    let vi: u64 = 0u64
+    while vi < vids.len() {
+        let vid: u32 = vids[vi]
+        let vb: [u8] = syms.get_bytes(vid)
+        if re.is_match_bytes_at_scratch(vb, 0u64, mut scratch) {
+            if postings.pair_to_list.get(pack_pair(nid, vid)) is .Some(rv) {
+                matched_raws.push(rv)
+                total_est += posting_entry_len(postings, rv)
+            }
+        }
+        vi += 1u64
+    }
+    if total_est == 0u64 { return [] }
+    let acc: Vec<u32> = Vec.with_capacity(total_est)
+    let ri: u64 = 0u64
+    while ri < matched_raws.len() {
+        let rv: u32 = matched_raws[ri]
+        if (rv & SINGLETON_BIT) != 0u32 {
+            acc.push(rv & SINGLETON_MASK)
+        } else {
+            Vec.append_copy(mut acc, postings.lists[rv.to_u64()])
+        }
+        ri += 1u64
+    }
+    if matched_raws.len() > 1u64 {
+        acc.sort()
+    }
+    acc
+}
+
+/// Evaluates a list of `Matcher`s against `(syms, postings)` using `all_refs` when only negative
+/// or empty matchers are supplied. Intersects positive matchers smallest-first via AVX2 SIMD
+/// (with O(1) inline singleton fast path) and subtracts negative matchers (`!=` and `!~`).
+pub fn select_series_with_all(
+    syms: SymTable,
+    postings: Postings,
+    all_refs: [u32],
+    matchers: [Matcher],
+) -> Vec<u32> {
+    if all_refs.len() == 0u64 {
+        return []
+    }
+    if matchers.len() == 0u64 {
+        let all: Vec<u32> = Vec.with_capacity(all_refs.len())
+        for r in all_refs { all.push(r) }
+        return all
+    }
+
+    let pos_eq_raw: Vec<u32> = []
+    let pos_custom: Vec<Vec<u32>> = []
+    let neg_eq_raw: Vec<u32> = []
+    let neg_custom: Vec<Vec<u32>> = []
+
+    let m_i: u64 = 0u64
+    while m_i < matchers.len() {
+        match matchers[m_i] {
+            .Eq { name, value } => {
+                if syms.lookup_bytes(name) is .Some(nid) {
+                    if syms.lookup_bytes(value) is .Some(vid) {
+                        if postings.pair_to_list.get(pack_pair(nid, vid)) is .Some(raw_val) {
+                            pos_eq_raw.push(raw_val)
+                        } else {
+                            return []
+                        }
+                    } else {
+                        return []
+                    }
+                } else {
+                    return []
+                }
+            }
+            .Regex { name, pattern } => {
+                let acc = eval_regex_label(syms, postings, name, pattern)
+                if acc.len() == 0u64 { return [] }
+                pos_custom.push(move acc)
+            }
+            .NotRegex { name, pattern } => {
+                let excl = eval_regex_label(syms, postings, name, pattern)
+                if excl.len() > 0u64 {
+                    neg_custom.push(move excl)
+                }
+            }
+            .Neq { name, value } => {
+                if syms.lookup_bytes(name) is .Some(nid) {
+                    if syms.lookup_bytes(value) is .Some(vid) {
+                        if postings.pair_to_list.get(pack_pair(nid, vid)) is .Some(rv) {
+                            neg_eq_raw.push(rv)
+                        }
+                    }
+                }
+            }
+        }
+        m_i += 1u64
+    }
+
+    // Sort `pos_eq_raw` by posting length ascending (puts any singleton first!).
+    let pi: u64 = 1u64
+    while pi < pos_eq_raw.len() {
+        let key_rv: u32 = pos_eq_raw[pi]
+        let key_len: u64 = posting_entry_len(postings, key_rv)
+        let j: u64 = pi
+        while j > 0u64 && posting_entry_len(postings, pos_eq_raw[j - 1u64]) > key_len {
+            pos_eq_raw[j] = pos_eq_raw[j - 1u64]
+            j -= 1u64
+        }
+        pos_eq_raw[j] = key_rv
+        pi += 1u64
+    }
+
+    let cur: Vec<u32> = []
+    let next_buf: Vec<u32> = []
+    let has_cur: bool = false
+
+    if pos_eq_raw.len() > 0u64 {
+        let rv0: u32 = pos_eq_raw[0u64]
+        if (rv0 & SINGLETON_BIT) != 0u32 {
+            let cand: u32 = rv0 & SINGLETON_MASK
+            let k: u64 = 1u64
+            while k < pos_eq_raw.len() {
+                let rvk: u32 = pos_eq_raw[k]
+                if (rvk & SINGLETON_BIT) != 0u32 {
+                    if (rvk & SINGLETON_MASK) != cand { return [] }
+                } else {
+                    let (hit, _) = gallop_find_simd(postings.lists[rvk.to_u64()].view_of(), 0u64, cand)
+                    if !hit { return [] }
+                }
+                k += 1u64
+            }
+            cur.push(cand)
+            has_cur = true
+        } else {
+            let first_lst: [u32] = postings.lists[rv0.to_u64()].view_of()
+            if pos_eq_raw.len() == 1u64 && pos_custom.len() == 0u64 && neg_eq_raw.len() == 0u64 && neg_custom.len() == 0u64 {
+                Vec.append_copy(mut cur, postings.lists[rv0.to_u64()])
+                return cur
+            }
+            if pos_eq_raw.len() >= 2u64 {
+                let rv1: u32 = pos_eq_raw[1u64]
+                if (rv1 & SINGLETON_BIT) != 0u32 {
+                    let cand: u32 = rv1 & SINGLETON_MASK
+                    let (hit, _) = gallop_find_simd(first_lst, 0u64, cand)
+                    if hit { cur.push(cand) }
+                } else {
+                    intersect_sorted_u32_into(first_lst, postings.lists[rv1.to_u64()].view_of(), mut cur)
+                }
+                has_cur = true
+                let k: u64 = 2u64
+                while k < pos_eq_raw.len() && cur.len() > 0u64 {
+                    next_buf.clear()
+                    let rvk: u32 = pos_eq_raw[k]
+                    if (rvk & SINGLETON_BIT) != 0u32 {
+                        let cand: u32 = rvk & SINGLETON_MASK
+                        let (hit, _) = gallop_find_simd(cur.view_of(), 0u64, cand)
+                        if hit { next_buf.push(cand) }
+                    } else {
+                        intersect_sorted_u32_into(cur.view_of(), postings.lists[rvk.to_u64()].view_of(), mut next_buf)
+                    }
+                    std.mem.swap(mut cur, mut next_buf)
+                    k += 1u64
+                }
+            } else {
+                Vec.append_copy(mut cur, postings.lists[rv0.to_u64()])
+                has_cur = true
+            }
+        }
+    }
+
+    let ci: u64 = 0u64
+    while ci < pos_custom.len() {
+        if !has_cur {
+            cur = std.mem.take(mut pos_custom[ci])
+            has_cur = true
+        } else if cur.len() > 0u64 {
+            next_buf.clear()
+            intersect_sorted_u32_into(cur.view_of(), pos_custom[ci].view_of(), mut next_buf)
+            std.mem.swap(mut cur, mut next_buf)
+        }
+        ci += 1u64
+    }
+
+    if !has_cur {
+        cur.reserve(all_refs.len())
+        for r in all_refs { cur.push(r) }
+    }
+
+    let ni: u64 = 0u64
+    while ni < neg_eq_raw.len() && cur.len() > 0u64 {
+        next_buf.clear()
+        let rv: u32 = neg_eq_raw[ni]
+        if (rv & SINGLETON_BIT) != 0u32 {
+            let excl: u32 = rv & SINGLETON_MASK
+            let excl_arr: [u32; 1] = [excl]
+            difference_sorted_u32_into(cur.view_of(), excl_arr, mut next_buf)
+        } else {
+            difference_sorted_u32_into(cur.view_of(), postings.lists[rv.to_u64()].view_of(), mut next_buf)
+        }
+        std.mem.swap(mut cur, mut next_buf)
+        ni += 1u64
+    }
+
+    let nci: u64 = 0u64
+    while nci < neg_custom.len() && cur.len() > 0u64 {
+        next_buf.clear()
+        difference_sorted_u32_into(cur.view_of(), neg_custom[nci].view_of(), mut next_buf)
+        std.mem.swap(mut cur, mut next_buf)
+        nci += 1u64
+    }
+
+    cur
+}
+
+/// Evaluates `matchers` for dense `0..total_series` series refs (convenience wrapper).
+pub fn select_series(
+    syms: SymTable,
+    postings: Postings,
+    total_series: u64,
+    matchers: [Matcher],
+) -> Vec<u32> {
+    if total_series == 0u64 { return [] }
+    // Only materialize `0..total_series` if there are no positive matchers.
+    let has_pos: bool = false
+    let i: u64 = 0u64
+    while i < matchers.len() {
+        if matchers[i] is .Eq { .. } | .Regex { .. } {
+            has_pos = true
+            break
+        }
+        i += 1u64
+    }
+    if has_pos {
+        let dummy: [u32; 1] = [0u32]
+        return select_series_with_all(syms, postings, dummy, matchers)
+    }
+    let all: Vec<u32> = Vec.with_capacity(total_series)
+    for k in 0u64..total_series { all.push(k.to_u32()) }
+    select_series_with_all(syms, postings, all.view_of(), matchers)
+}

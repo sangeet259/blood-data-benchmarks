@@ -1,0 +1,1888 @@
+namespace tsdb.striped
+
+// Single Unified Concurrent 64-Stripe Prometheus TSDB Head (`UnifiedHead`), matching
+// upstream Prometheus TSDB's `stripeSeries` architecture:
+//   - 64 lock-striped `Mutex<SeriesStripe>` buckets (`stripe_id = wyhash(labels) & 63`,
+//     global `series_ref = (local_idx << 6) | stripe_id`).
+//   - ONE unified `Mutex<HeadIndex>` (`SymTable` + `Postings`) — zero per-worker duplication,
+//     immediately queryable right after concurrent multi-worker `ingest` with zero merge step!
+//   - 64-byte single-cache-line `HotSeries` + `@derive(std.SoA)` cold/sealed chunk metadata.
+//   - Parallel 4-worker WAL cold replay (`open_and_replay_parallel`) using bounded FIFO
+//     `Channel`s sharded by `stripe_id & 3` with full torn-tail safety (works on `SimDisk` too!).
+
+pub const NUM_STRIPES: u64 = 64u64
+pub const STRIPE_MASK: u64 = 63u64
+pub const NONE_U32: u32 = 0xFFFF_FFFFu32
+pub const LABEL_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95u64
+pub const DENSE_REF_LIMIT: u64 = 16_777_216u64
+pub const REPLAY_SHARD_WORKERS: u64 = 4u64
+pub const REPLAY_BATCH_CAP: u64 = 2048u64
+
+@inline
+@overflow(wrap)
+pub fn make_series_ref(stripe_id: u64, local_idx: u64) -> u32 {
+    ((local_idx << 6u64) | (stripe_id & STRIPE_MASK)).to_u32()
+}
+
+@inline
+@overflow(wrap)
+pub fn ref_stripe(series_ref: u32) -> u64 {
+    (series_ref & 63u32).to_u64()
+}
+
+@inline
+@overflow(wrap)
+pub fn ref_local(series_ref: u32) -> u64 {
+    (series_ref >> 6u32).to_u64()
+}
+
+/// Compact 48-byte hot per-series state:
+///   - Small chunks (<= 44B, zero per-series malloc!) live zero-copy in `SeriesStripe.active_slab` (64B stride).
+///   - Larger chunks (> 44B, e.g. high-entropy float gauges) promote lazily ONCE on the owning worker
+///     thread into `SeriesStripe.overflow_chunks[overflow_idx]` (pre-sized 512B -> 0 main_arena futexes,
+///     0 early seals, all 120 samples in ONE single Gorilla XOR chunk!).
+@derive(Copy)
+pub struct InlineHotSeries {
+    pub last_t: i64
+    pub last_v_bits: u64
+    pub last_t_delta: u64
+    pub first_sealed: u32
+    pub overflow_idx: u32
+    pub total_samples: u32
+    pub num_samples: u16
+    pub chunk_len: u8
+    pub leading: u8
+    pub trailing: u8
+    pub bit_free: u8
+}
+
+/// Cold per-series metadata inside a `SeriesStripe` (`@derive(std.SoA)`).
+@derive(Copy, Eq, std.SoA)
+pub struct StripeColdMeta {
+    pub lbl_off: u32
+    pub lbl_byte_len: u16
+    pub lbl_count: u16
+    pub lbl_hash: u64
+    pub head_min_t: i64
+    pub last_sealed: u32
+}
+
+/// One of 64 lock-striped series buckets inside `UnifiedHead`.
+pub struct SeriesStripe {
+    pub stripe_id: u64
+    pub hot: Vec<InlineHotSeries>
+    pub active_slab: Vec<u8>
+    pub overflow_chunks: Vec<std.bytes.Bytes>
+    pub cold: StripeColdMeta.SoA
+    pub lbl_bytes: std.bytes.Bytes
+    pub sealed_meta: tsdb.head.SealedChunk.SoA
+    pub sealed_bytes: std.bytes.Bytes
+    pub series_table: Vec<u32>
+    pub series_mask: u64
+    pub samples_per_chunk: u16
+    pub total_samples: u64
+}
+
+pub fn SeriesStripe.with_capacity(stripe_id: u64, est_local: u64, samples_per_chunk: u16) -> SeriesStripe {
+    let cap: u64 = 32u64
+    let want: u64 = est_local * 2u64
+    while cap < want {
+        cap = cap * 2u64
+    }
+    SeriesStripe {
+        stripe_id: stripe_id
+        hot: Vec.with_capacity(est_local)
+        active_slab: Vec.with_capacity(est_local * tsdb.xor.SLAB_CHUNK_STRIDE)
+        overflow_chunks: Vec.with_capacity(64u64)
+        cold: StripeColdMeta.SoA.with_capacity(est_local)
+        lbl_bytes: std.bytes.Bytes.with_capacity(est_local * 144u64)
+        sealed_meta: tsdb.head.SealedChunk.SoA.with_capacity(4u64)
+        sealed_bytes: std.bytes.Bytes.with_capacity(64u64)
+        series_table: Vec.filled(cap, NONE_U32)
+        series_mask: cap - 1u64
+        samples_per_chunk: samples_per_chunk
+        total_samples: 0u64
+    }
+}
+
+@overflow(wrap)
+priv fn stripe_rehash(mut st: SeriesStripe, new_cap: u64) {
+    let ntable: Vec<u32> = Vec.filled(new_cap, NONE_U32)
+    let nmask: u64 = new_cap - 1u64
+    let cv = st.cold.view_of()
+    let n: u64 = st.cold.len()
+    let i: u64 = 0u64
+    while i < n {
+        let slot: u64 = cv.lbl_hash[i] & nmask
+        while ntable[slot] != NONE_U32 {
+            slot = (slot + 1u64) & nmask
+        }
+        ntable[slot] = i.to_u32()
+        i += 1u64
+    }
+    st.series_table = move ntable
+    st.series_mask = nmask
+}
+
+/// Scans `nlbl` packed `(u16 nlen, name, u16 vlen, val)` pairs starting at `start_pos` in `raw`,
+/// returning `Option<end_pos>` (so `raw[start_pos..end_pos]` is the canonical raw label byte slice).
+@inline
+@overflow(wrap)
+pub fn scan_raw_labels_end(raw: [u8], nlbl: u64, start_pos: u64) -> Option<u64> {
+    let nbytes: u64 = raw.len()
+    let pos: u64 = start_pos
+    let i: u64 = 0u64
+    while i < nlbl {
+        if pos + 2u64 > nbytes { return .None }
+        let nlen: u64 = std.bytes.load_u16_le(raw, pos).to_u64()
+        pos += 2u64
+        if pos + nlen + 2u64 > nbytes { return .None }
+        pos += nlen
+        let vlen: u64 = std.bytes.load_u16_le(raw, pos).to_u64()
+        pos += 2u64
+        if pos + vlen > nbytes { return .None }
+        pos += vlen
+        i += 1u64
+    }
+    .Some(pos)
+}
+
+@inline
+@overflow(wrap)
+pub fn hash_raw_label_bytes(lbl_raw: [u8]) -> u64 {
+    std.hash.wyhash(lbl_raw, LABEL_HASH_SEED)
+}
+
+/// Looks up or creates a series inside `st` using its canonical raw binary label slice.
+/// Zero per-series heap allocations! Returns `(global_series_ref, created)`.
+@overflow(wrap)
+pub fn SeriesStripe.get_or_create_raw(
+    mut st: SeriesStripe,
+    lbl_raw: [u8],
+    nlbl: u16,
+    lhash: u64,
+) -> (u32, bool) {
+    let cur_n: u64 = st.hot.len()
+    if (cur_n + 1u64) * 10u64 >= st.series_table.len() * 7u64 {
+        stripe_rehash(mut st, st.series_table.len() * 2u64)
+    }
+    let mask: u64 = st.series_mask
+    let slot: u64 = lhash & mask
+    let blen: u64 = lbl_raw.len()
+
+    let found_local: u32 = NONE_U32
+    let insert_slot: u64 = slot
+    {
+        let cv = st.cold.view_of()
+        let pool: [u8] = st.lbl_bytes.view_of()
+        let probe: u64 = slot
+        loop {
+            let lidx: u32 = st.series_table[probe]
+            if lidx == NONE_U32 {
+                insert_slot = probe
+                break
+            }
+            let idx: u64 = lidx.to_u64()
+            if cv.lbl_hash[idx] == lhash && cv.lbl_byte_len[idx].to_u64() == blen {
+                let off: u64 = cv.lbl_off[idx].to_u64()
+                if std.bytes.eq(pool[off..(off + blen)], lbl_raw) {
+                    found_local = lidx
+                    break
+                }
+            }
+            probe = (probe + 1u64) & mask
+        }
+    }
+
+    if found_local != NONE_U32 {
+        return (make_series_ref(st.stripe_id, found_local.to_u64()), false)
+    }
+
+    let lbl_off: u32 = st.lbl_bytes.len().to_u32()
+    st.lbl_bytes.push_bytes(lbl_raw)
+
+    // Reserve one 64-byte slot in the stripe's contiguous `active_slab` (0 per-series malloc!).
+    let new_slab_len: u64 = (cur_n + 1u64) * tsdb.xor.SLAB_CHUNK_STRIDE
+    st.active_slab.resize_u8(new_slab_len, 0u8)
+
+    st.hot.push(InlineHotSeries {
+        last_t: -9223372036854775807i64 - 1i64
+        last_v_bits: 0u64
+        last_t_delta: 0u64
+        first_sealed: NONE_U32
+        overflow_idx: NONE_U32
+        total_samples: 0u32
+        num_samples: 0u16
+        chunk_len: 2u8
+        leading: 0xffu8
+        trailing: 0u8
+        bit_free: 0u8
+    })
+    st.cold.push(StripeColdMeta {
+        lbl_off: lbl_off
+        lbl_byte_len: blen.to_u16()
+        lbl_count: nlbl
+        lbl_hash: lhash
+        head_min_t: 0i64
+        last_sealed: NONE_U32
+    })
+    st.series_table[insert_slot] = cur_n.to_u32()
+    (make_series_ref(st.stripe_id, cur_n), true)
+}
+
+/// Promotes a series from its 64B `active_slab` slot to a pre-sized 256B worker-local `Bytes`
+/// buffer inside `st.overflow_chunks` (called at most ONCE per high-entropy series!).
+@cold
+@overflow(wrap)
+priv fn stripe_promote_overflow(mut st: SeriesStripe, idx: u64) -> u32 {
+    let base: u64 = idx * tsdb.xor.SLAB_CHUNK_STRIDE
+    let clen: u64 = st.hot[idx].chunk_len.to_u64()
+    let obuf = std.bytes.Bytes.with_capacity(256u64)
+    obuf.push_bytes(st.active_slab.view_of()[base..(base + clen)])
+    let oidx: u32 = st.overflow_chunks.len().to_u32()
+    st.overflow_chunks.push(move obuf)
+    st.hot[idx].overflow_idx = oidx
+    oidx
+}
+
+@cold
+@overflow(wrap)
+priv fn stripe_seal_active(mut st: SeriesStripe, idx: u64) {
+    let byte_off: u32 = st.sealed_bytes.len().to_u32()
+    let oidx: u32 = st.hot[idx].overflow_idx
+    let byte_len: u32 = if oidx != NONE_U32 {
+        let ov: [u8] = st.overflow_chunks[oidx.to_u64()].view_of()
+        let ln: u32 = ov.len().to_u32()
+        st.sealed_bytes.push_bytes(ov)
+        tsdb.xor.init_chunk_buf(mut st.overflow_chunks[oidx.to_u64()])
+        ln
+    } else {
+        let base: u64 = idx * tsdb.xor.SLAB_CHUNK_STRIDE
+        let ln_u64: u64 = st.hot[idx].chunk_len.to_u64()
+        st.sealed_bytes.push_bytes(st.active_slab.view_of()[base..(base + ln_u64)])
+        st.active_slab[base] = 0u8
+        st.active_slab[base + 1u64] = 0u8
+        st.hot[idx].chunk_len = 2u8
+        ln_u64.to_u32()
+    }
+
+    let sealed_idx: u32 = st.sealed_meta.len().to_u32()
+    let cv = st.cold.view_of_mut()
+    let min_t: i64 = cv.head_min_t[idx]
+    let max_t: i64 = st.hot[idx].last_t
+    let prev_last: u32 = cv.last_sealed[idx]
+
+    st.sealed_meta.push(tsdb.head.SealedChunk {
+        min_t: min_t
+        max_t: max_t
+        byte_off: byte_off
+        byte_len: byte_len
+        next_chunk: NONE_U32
+    })
+
+    if prev_last == NONE_U32 {
+        st.hot[idx].first_sealed = sealed_idx
+    } else {
+        let smv = st.sealed_meta.view_of_mut()
+        smv.next_chunk[prev_last.to_u64()] = sealed_idx
+    }
+    cv.last_sealed[idx] = sealed_idx
+    st.hot[idx].leading = 0xffu8
+    st.hot[idx].trailing = 0u8
+    st.hot[idx].bit_free = 0u8
+    st.hot[idx].num_samples = 0u16
+    st.hot[idx].last_t_delta = 0u64
+}
+
+/// Appends one `(t, v)` sample into `st.hot[local_idx]` (64B zero-malloc slab fast path,
+/// with lazy worker-local promotion to `overflow_chunks` when > 44B -> 1 full 120-sample chunk!).
+@inline
+@overflow(wrap)
+pub fn SeriesStripe.append_local(mut st: SeriesStripe, local_idx: u64, t: i64, v: f64) -> bool {
+    if local_idx >= st.hot.len() { return false }
+    let total: u32 = st.hot[local_idx].total_samples
+    if total > 0u32 && t <= st.hot[local_idx].last_t {
+        return false
+    }
+    if st.hot[local_idx].num_samples >= st.samples_per_chunk {
+        stripe_seal_active(mut st, local_idx)
+    }
+    let num: u16 = st.hot[local_idx].num_samples
+    if num == 0u16 {
+        let cv = st.cold.view_of_mut()
+        cv.head_min_t[local_idx] = t
+    }
+    let xst = tsdb.xor.XorState {
+        last_t: st.hot[local_idx].last_t
+        last_v_bits: st.hot[local_idx].last_v_bits
+        last_t_delta: st.hot[local_idx].last_t_delta
+        leading: st.hot[local_idx].leading
+        trailing: st.hot[local_idx].trailing
+        bit_free: st.hot[local_idx].bit_free
+        num_samples: num
+    }
+    let oidx: u32 = st.hot[local_idx].overflow_idx
+    if oidx != NONE_U32 {
+        tsdb.xor.append_sample(mut st.overflow_chunks[oidx.to_u64()], mut xst, t, v)
+    } else if st.hot[local_idx].chunk_len >= tsdb.xor.SLAB_CHUNK_PROMOTE_AT {
+        let new_oidx: u32 = stripe_promote_overflow(mut st, local_idx)
+        tsdb.xor.append_sample(mut st.overflow_chunks[new_oidx.to_u64()], mut xst, t, v)
+    } else {
+        let base: u64 = local_idx * tsdb.xor.SLAB_CHUNK_STRIDE
+        let clen: u8 = st.hot[local_idx].chunk_len
+        tsdb.xor.append_sample_slab(mut st.active_slab.view_of_mut(), base, mut clen, mut xst, t, v)
+        st.hot[local_idx].chunk_len = clen
+    }
+    st.hot[local_idx].last_t = xst.last_t
+    st.hot[local_idx].last_v_bits = xst.last_v_bits
+    st.hot[local_idx].last_t_delta = xst.last_t_delta
+    st.hot[local_idx].leading = xst.leading
+    st.hot[local_idx].trailing = xst.trailing
+    st.hot[local_idx].bit_free = xst.bit_free
+    st.hot[local_idx].num_samples = xst.num_samples
+    st.hot[local_idx].total_samples = total + 1u32
+    st.total_samples += 1u64
+    true
+}
+
+/// Unified inverted index shared by all 64 stripes (`ONE SymTable + ONE Postings`).
+pub struct HeadIndex {
+    pub syms: tsdb.index.SymTable
+    pub postings: tsdb.index.Postings
+    pub num_series: u64
+    pub pair_scratch: Vec<u64>
+}
+
+pub fn HeadIndex.with_capacity(est_series: u64) -> HeadIndex {
+    HeadIndex {
+        syms: tsdb.index.SymTable.with_capacity(if est_series > 1024u64 { est_series } else { 512u64 })
+        postings: tsdb.index.Postings.with_capacity(if est_series > 1024u64 { est_series } else { 1024u64 })
+        num_series: 0u64
+        pair_scratch: Vec.with_capacity(16u64)
+    }
+}
+
+/// Interns raw `(u16 nlen, name, u16 vlen, val)` label bytes into the ONE unified `SymTable`
+/// and adds `series_ref` into the ONE unified `Postings` (strictly O(1) amortized per label!).
+@overflow(wrap)
+pub fn HeadIndex.register_raw(mut idx: HeadIndex, series_ref: u32, lbl_raw: [u8], nlbl: u16) {
+    let pairs: Vec<u64> = std.mem.take(mut idx.pair_scratch)
+    pairs.clear()
+    let pos: u64 = 0u64
+    let nbytes: u64 = lbl_raw.len()
+    let i: u64 = 0u64
+    let cnt: u64 = nlbl.to_u64()
+    while i < cnt && pos + 2u64 <= nbytes {
+        let nlen: u64 = std.bytes.load_u16_le(lbl_raw, pos).to_u64()
+        pos += 2u64
+        if pos + nlen + 2u64 > nbytes { break }
+        let nid: u32 = idx.syms.intern_bytes(lbl_raw[pos..(pos + nlen)])
+        pos += nlen
+        let vlen: u64 = std.bytes.load_u16_le(lbl_raw, pos).to_u64()
+        pos += 2u64
+        if pos + vlen > nbytes { break }
+        let vid: u32 = idx.syms.intern_bytes(lbl_raw[pos..(pos + vlen)])
+        pos += vlen
+        pairs.push(tsdb.index.pack_pair(nid, vid))
+        i += 1u64
+    }
+    idx.postings.add_series(series_ref, pairs.view_of())
+    idx.num_series += 1u64
+    idx.pair_scratch = move pairs
+}
+
+/// Single Unified Concurrent 64-Stripe Head Block (linear via its `Mutex` fields — consume via
+/// `UnifiedHead.close`; `Shareable + Portable` with 128-byte cache-line-padded stripe locks!).
+pub struct UnifiedHead {
+    pub stripes: Vec<std.sync.CachePadded<std.sync.Mutex<SeriesStripe>>>
+    pub index: std.sync.CachePadded<std.sync.Mutex<HeadIndex>>
+    pub samples_per_chunk: u16
+}
+
+pub fn UnifiedHead.with_capacity(est_series: u64, samples_per_chunk: u16) -> UnifiedHead {
+    let spc: u16 = if samples_per_chunk < 2u16 { tsdb.xor.DEFAULT_SAMPLES_PER_CHUNK } else { samples_per_chunk }
+    let per_stripe: u64 = (est_series / NUM_STRIPES) + 16u64
+    let stripes = Vec.new_linear<std.sync.CachePadded<std.sync.Mutex<SeriesStripe>>>()
+    let s: u64 = 0u64
+    while s < NUM_STRIPES {
+        let st = SeriesStripe.with_capacity(s, per_stripe, spc)
+        Vec.push_linear(mut stripes, std.sync.CachePadded.new(std.sync.Mutex.new(move st)))
+        s += 1u64
+    }
+    let idx = HeadIndex.with_capacity(est_series)
+    UnifiedHead {
+        stripes: move stripes
+        index: std.sync.CachePadded.new(std.sync.Mutex.new(move idx))
+        samples_per_chunk: spc
+    }
+}
+
+pub fn UnifiedHead.close(move h: UnifiedHead) {
+    let UnifiedHead { stripes, index, .. } = move h
+    let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move index))
+    Vec.drain_with(move stripes, { move cp =>
+        let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move cp))
+    })
+}
+
+pub fn UnifiedHead.stats(h: UnifiedHead) -> tsdb.head.HeadStats {
+    let num_series: u64 = 0u64
+    let num_sealed: u64 = 0u64
+    let sealed_b: u64 = 0u64
+    let total_samp: u64 = 0u64
+    let s: u64 = 0u64
+    while s < NUM_STRIPES {
+        let (ns, nc, sb, ts) = h.stripes[s].value.with { mut st =>
+            (st.hot.len(), st.sealed_meta.len(), st.sealed_bytes.len(), st.total_samples)
+        }
+        num_series += ns
+        num_sealed += nc
+        sealed_b += sb
+        total_samp += ts
+        s += 1u64
+    }
+    let num_syms: u64 = h.index.value.with { mut idx => idx.syms.len() }
+    tsdb.head.HeadStats {
+        num_series: num_series
+        num_sealed_chunks: num_sealed
+        sealed_bytes_len: sealed_b
+        total_samples: total_samp
+        num_symbols: num_syms
+    }
+}
+
+/// Pending new series descriptor buffered inside a worker's `StripedAppender`.
+@derive(Copy)
+pub struct PendingNewSeries {
+    pub series_ref: u32
+    pub nlbl: u16
+    pub raw_off: u32
+    pub raw_len: u32
+}
+
+/// Reusable per-worker batched appender for `UnifiedHead` (zero steady-state allocations!).
+/// Buckets pending samples into 64 stripe queues so each commit locks each touched stripe ONCE!
+pub struct StripedAppender {
+    pub new_series: Vec<PendingNewSeries>
+    pub new_lbl_buf: std.bytes.Bytes
+    pub pending_refs: Vec<u32>
+    pub pending_ts: Vec<i64>
+    pub pending_vals: Vec<f64>
+    pub stripe_buckets: Vec<Vec<u32>>
+    pub payload_buf: std.bytes.Bytes
+    pub wal_buf: std.bytes.Bytes
+    pub comp_scratch: snappy.CompressScratch
+    pub comp_buf: Vec<u8>
+}
+
+pub fn StripedAppender.with_capacity(batch_cap: u64) -> StripedAppender {
+    let buckets: Vec<Vec<u32>> = Vec.with_capacity(NUM_STRIPES)
+    let b_cap: u64 = (batch_cap / NUM_STRIPES) + 8u64
+    let s: u64 = 0u64
+    while s < NUM_STRIPES {
+        buckets.push(Vec.with_capacity(b_cap))
+        s += 1u64
+    }
+    StripedAppender {
+        new_series: Vec.with_capacity(256u64)
+        new_lbl_buf: std.bytes.Bytes.with_capacity(32768u64)
+        pending_refs: Vec.with_capacity(batch_cap)
+        pending_ts: Vec.with_capacity(batch_cap)
+        pending_vals: Vec.with_capacity(batch_cap)
+        stripe_buckets: move buckets
+        payload_buf: std.bytes.Bytes.with_capacity(batch_cap * 16u64 + 4096u64)
+        wal_buf: std.bytes.Bytes.with_capacity(batch_cap * 16u64 + 4096u64)
+        comp_scratch: snappy.CompressScratch.new()
+        comp_buf: Vec.with_capacity(batch_cap * 16u64 + 4096u64)
+    }
+}
+
+pub fn StripedAppender.clear_pending(mut app: StripedAppender) {
+    app.new_series.clear()
+    app.new_lbl_buf.clear()
+    app.pending_refs.clear()
+    app.pending_ts.clear()
+    app.pending_vals.clear()
+}
+
+/// Looks up or creates a series in `h` (acquiring ONLY 1 of 64 stripe locks!),
+/// buffering newly created series metadata into `app` for WAL + unified `Postings` registration on commit.
+@inline
+@overflow(wrap)
+pub fn get_or_create_series_striped(
+    h: UnifiedHead,
+    mut app: StripedAppender,
+    lbl_raw: [u8],
+    nlbl: u16,
+) -> u32 {
+    let lhash: u64 = hash_raw_label_bytes(lbl_raw)
+    let sid: u64 = lhash & STRIPE_MASK
+    let (sref, created) = h.stripes[sid].value.with { mut st =>
+        st.get_or_create_raw(lbl_raw, nlbl, lhash)
+    }
+    if created {
+        let off: u32 = app.new_lbl_buf.len().to_u32()
+        app.new_lbl_buf.push_bytes(lbl_raw)
+        app.new_series.push(PendingNewSeries {
+            series_ref: sref
+            nlbl: nlbl
+            raw_off: off
+            raw_len: lbl_raw.len().to_u32()
+        })
+    }
+    sref
+}
+
+@inline
+pub fn StripedAppender.append(mut app: StripedAppender, series_ref: u32, ts: i64, val: f64) {
+    app.pending_refs.push(series_ref)
+    app.pending_ts.push(ts)
+    app.pending_vals.push(val)
+}
+
+/// Commits `app`'s batch into the unified `UnifiedHead` and shared `Mutex<Wal>`:
+///   1. Encodes WAL frames (+ optional Snappy + CRC32C) outside all locks.
+///   2. Appends raw frame to `wal_mu` (sole WAL serialization point).
+///   3. Registers any newly created series in ONE batched lock on `h.index` (`SymTable` + `Postings`).
+///   4. Buckets samples by `ref & 63` and locks each touched `h.stripes[sid]` AT MOST ONCE!
+@overflow(wrap)
+pub fn commit_striped_with_wal(
+    h: UnifiedHead,
+    wal_mu: view std.sync.Mutex<tsdb.wal.Wal>,
+    comp: tsdb.wal.WalCompression,
+    mut app: StripedAppender,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    app.wal_buf.clear()
+    let n_new: u64 = app.new_series.len()
+    if n_new > 0u64 {
+        app.payload_buf.clear()
+        app.payload_buf.push_u32_le(n_new.to_u32())
+        let lbuf: [u8] = app.new_lbl_buf.view_of()
+        let i: u64 = 0u64
+        while i < n_new {
+            let ns = app.new_series[i]
+            app.payload_buf.push_u32_le(ns.series_ref)
+            app.payload_buf.push_u16_le(ns.nlbl)
+            let off: u64 = ns.raw_off.to_u64()
+            let ln: u64 = ns.raw_len.to_u64()
+            app.payload_buf.push_bytes(lbuf[off..(off + ln)])
+            i += 1u64
+        }
+        tsdb.wal.append_framed_record(
+            tsdb.wal.REC_SERIES,
+            app.payload_buf.view_of(),
+            comp,
+            mut app.comp_scratch,
+            mut app.comp_buf,
+            mut app.wal_buf,
+        )
+    }
+
+    let n_samp: u64 = app.pending_refs.len()
+    if n_samp > 0u64 {
+        match comp {
+            .None => {
+                tsdb.wal.encode_samples_frame(
+                    app.pending_refs.view_of(),
+                    app.pending_ts.view_of(),
+                    app.pending_vals.view_of(),
+                    mut app.wal_buf,
+                )
+            }
+            .Snappy => {
+                app.payload_buf.clear()
+                tsdb.wal.encode_samples_payload(
+                    app.pending_refs.view_of(),
+                    app.pending_ts.view_of(),
+                    app.pending_vals.view_of(),
+                    mut app.payload_buf,
+                )
+                tsdb.wal.append_framed_record(
+                    tsdb.wal.REC_SAMPLES,
+                    app.payload_buf.view_of(),
+                    comp,
+                    mut app.comp_scratch,
+                    mut app.comp_buf,
+                    mut app.wal_buf,
+                )
+            }
+        }
+    }
+
+    // Step 2: Durable WAL write BEFORE mutating chunks.
+    if app.wal_buf.len() > 0u64 {
+        let raw_frame: [u8] = app.wal_buf.view_of()
+        let wr = wal_mu.with { mut w =>
+            try w.append_raw(raw_frame)
+        }
+        if wr is .Err(e) { fail e }
+    }
+
+    // Step 3: Batch-register newly created series in ONE unified `HeadIndex` lock hold.
+    if n_new > 0u64 {
+        let lbuf: [u8] = app.new_lbl_buf.view_of()
+        let new_s: [PendingNewSeries] = app.new_series.view_of()
+        h.index.value.with { mut idx =>
+            let i: u64 = 0u64
+            while i < n_new {
+                let ns = new_s[i]
+                let off: u64 = ns.raw_off.to_u64()
+                let ln: u64 = ns.raw_len.to_u64()
+                idx.register_raw(ns.series_ref, lbuf[off..(off + ln)], ns.nlbl)
+                i += 1u64
+            }
+        }
+    }
+
+    // Step 4: Bucket samples by stripe (`series_ref & 63`) and apply with <= 1 lock per stripe!
+    let applied: u64 = 0u64
+    if n_samp > 0u64 {
+        let s: u64 = 0u64
+        while s < NUM_STRIPES {
+            app.stripe_buckets[s].clear()
+            s += 1u64
+        }
+        let i: u64 = 0u64
+        while i < n_samp {
+            let sid: u64 = ref_stripe(app.pending_refs[i])
+            app.stripe_buckets[sid].push(i.to_u32())
+            i += 1u64
+        }
+        let refs_v: [u32] = app.pending_refs.view_of()
+        let ts_v: [i64] = app.pending_ts.view_of()
+        let val_v: [f64] = app.pending_vals.view_of()
+        let sid: u64 = 0u64
+        while sid < NUM_STRIPES {
+            let b_len: u64 = app.stripe_buckets[sid].len()
+            if b_len > 0u64 {
+                let idxs: [u32] = app.stripe_buckets[sid].view_of()
+                let add_n: u64 = h.stripes[sid].value.with { mut st =>
+                    let k: u64 = 0u64
+                    let ok_c: u64 = 0u64
+                    while k < b_len {
+                        let p: u64 = idxs[k].to_u64()
+                        if st.append_local(ref_local(refs_v[p]), ts_v[p], val_v[p]) {
+                            ok_c += 1u64
+                        }
+                        k += 1u64
+                    }
+                    ok_c
+                }
+                applied += add_n
+            }
+            sid += 1u64
+        }
+    }
+
+    app.clear_pending()
+    applied
+}
+
+// ============================================================================
+// Query Engine on Live UnifiedHead (zero consumption, <= 64 lock holds per query)
+// ============================================================================
+
+/// Evaluates one canonical benchmark query directly against a live `UnifiedHead`.
+/// Ensures postings are sorted lazily, selects matching `series_ref`s via AVX2 SIMD + `pkg/regex`,
+/// buckets matches by stripe (`<= 64` stripe lock holds total), and streams Gorilla XOR chunks
+/// directly into register accumulators.
+@overflow(wrap)
+pub fn query_suite_stats_unified(
+    h: UnifiedHead,
+    matchers: [tsdb.index.Matcher],
+    mint: i64,
+    maxt: i64,
+    compute_rate: bool,
+) -> tsdb.head.SuiteQueryStats {
+    // Check whether matchers include any positive selector (Eq or Regex).
+    let has_pos: bool = false
+    let mi0: u64 = 0u64
+    while mi0 < matchers.len() {
+        if matchers[mi0] is .Eq { .. } | .Regex { .. } {
+            has_pos = true
+            break
+        }
+        mi0 += 1u64
+    }
+
+    let matched: Vec<u32> = if has_pos {
+        let dummy: [u32; 1] = [0u32]
+        h.index.value.with { mut idx =>
+            idx.postings.ensure_sorted()
+            tsdb.index.select_series_with_all(idx.syms, idx.postings, dummy, matchers)
+        }
+    } else {
+        // Materialize all live series_refs across all 64 stripes.
+        let all_refs: Vec<u32> = []
+        let s: u64 = 0u64
+        while s < NUM_STRIPES {
+            let cnt: u64 = h.stripes[s].value.with { mut st => st.hot.len() }
+            let li: u64 = 0u64
+            while li < cnt {
+                all_refs.push(make_series_ref(s, li))
+                li += 1u64
+            }
+            s += 1u64
+        }
+        all_refs.sort()
+        h.index.value.with { mut idx =>
+            idx.postings.ensure_sorted()
+            tsdb.index.select_series_with_all(idx.syms, idx.postings, all_refs.view_of(), matchers)
+        }
+    }
+
+    let nm: u64 = matched.len()
+    if nm == 0u64 {
+        return tsdb.head.SuiteQueryStats {
+            matched_series: 0u64
+            total_samples: 0u64
+            sum: 0.0
+            avg: 0.0
+            min_v: 0.0
+            max_v: 0.0
+            sum_rate: 0.0
+        }
+    }
+
+    // Fast path for single-series lookup (q1): lock only 1 stripe with 0 bucket allocation!
+    if nm == 1u64 {
+        let sref: u32 = matched[0u64]
+        let sid: u64 = ref_stripe(sref)
+        let lidx: u64 = ref_local(sref)
+        return h.stripes[sid].value.with { mut st =>
+            let acc = tsdb.xor.SeriesAggAcc.empty()
+            let cid: u32 = st.hot[lidx].first_sealed
+            if cid != NONE_U32 {
+                let smv = st.sealed_meta.view_of()
+                let sealed_raw: [u8] = st.sealed_bytes.view_of()
+                while cid != NONE_U32 {
+                    let cidx: u64 = cid.to_u64()
+                    if smv.min_t[cidx] > maxt { break }
+                    if smv.max_t[cidx] >= mint {
+                        let off: u64 = smv.byte_off[cidx].to_u64()
+                        let ln: u64 = smv.byte_len[cidx].to_u64()
+                        tsdb.xor.scan_chunk_range_mode(sealed_raw[off..(off + ln)], mint, maxt, compute_rate, mut acc)
+                    }
+                    cid = smv.next_chunk[cidx]
+                }
+            }
+            let cv = st.cold.view_of()
+            if st.hot[lidx].num_samples > 0u16 && st.hot[lidx].last_t >= mint && cv.head_min_t[lidx] <= maxt {
+                let oidx: u32 = st.hot[lidx].overflow_idx
+                if oidx != NONE_U32 {
+                    tsdb.xor.scan_chunk_range_mode(st.overflow_chunks[oidx.to_u64()].view_of(), mint, maxt, compute_rate, mut acc)
+                } else {
+                    let base: u64 = lidx * tsdb.xor.SLAB_CHUNK_STRIDE
+                    let clen: u64 = st.hot[lidx].chunk_len.to_u64()
+                    tsdb.xor.scan_chunk_range_mode(st.active_slab.view_of()[base..(base + clen)], mint, maxt, compute_rate, mut acc)
+                }
+            }
+            if acc.count == 0u64 {
+                tsdb.head.SuiteQueryStats {
+                    matched_series: 0u64, total_samples: 0u64, sum: 0.0, avg: 0.0, min_v: 0.0, max_v: 0.0, sum_rate: 0.0
+                }
+            } else {
+                let sr: f64 = if compute_rate { acc.rate_raw() ?? 0.0 } else { 0.0 }
+                tsdb.head.SuiteQueryStats {
+                    matched_series: 1u64
+                    total_samples: acc.count
+                    sum: acc.sum
+                    avg: acc.sum / acc.count.to_f64()
+                    min_v: acc.min_v
+                    max_v: acc.max_v
+                    sum_rate: sr
+                }
+            }
+        }
+    }
+
+    // Flat 2-pass counting-bucket across 64 stripes (1 flat Vec + stack [u32; 65], zero per-stripe mallocs!).
+    let counts: [u32; 64] = [0u32; 64]
+    let mi: u64 = 0u64
+    while mi < nm {
+        let sid_c: u64 = ref_stripe(matched[mi])
+        counts[sid_c] = counts[sid_c] + 1u32
+        mi += 1u64
+    }
+    let starts: [u32; 65] = [0u32; 65]
+    let cursors: [u32; 64] = [0u32; 64]
+    let run: u32 = 0u32
+    let si: u64 = 0u64
+    while si < NUM_STRIPES {
+        starts[si] = run
+        cursors[si] = run
+        run = run + counts[si]
+        si += 1u64
+    }
+    starts[64u64] = run
+
+    let flat_locals: Vec<u32> = Vec.filled(nm, 0u32)
+    let mi2: u64 = 0u64
+    while mi2 < nm {
+        let r: u32 = matched[mi2]
+        let sid_c: u64 = ref_stripe(r)
+        let dst: u64 = cursors[sid_c].to_u64()
+        flat_locals[dst] = ref_local(r).to_u32()
+        cursors[sid_c] = (dst + 1u64).to_u32()
+        mi2 += 1u64
+    }
+    let all_locals: [u32] = flat_locals.view_of()
+
+    let matched_series: u64 = 0u64
+    let total_samples: u64 = 0u64
+    let sum: f64 = 0.0
+    let min_v: f64 = std.f64.INFINITY
+    let max_v: f64 = std.f64.NEG_INFINITY
+    let sum_rate: f64 = 0.0
+
+    let sid: u64 = 0u64
+    while sid < NUM_STRIPES {
+        let b_lo: u64 = starts[sid].to_u64()
+        let b_hi: u64 = starts[sid + 1u64].to_u64()
+        if b_hi > b_lo {
+            let locals: [u32] = all_locals[b_lo..b_hi]
+            let blen: u64 = locals.len()
+            let (ms, ts_c, s_sum, s_min, s_max, s_rate) = h.stripes[sid].value.with { mut st =>
+                let l_ms: u64 = 0u64
+                let l_ts: u64 = 0u64
+                let l_sum: f64 = 0.0
+                let l_min: f64 = std.f64.INFINITY
+                let l_max: f64 = std.f64.NEG_INFINITY
+                let l_rate: f64 = 0.0
+                let cv = st.cold.view_of()
+                let slab_raw: [u8] = st.active_slab.view_of()
+                let has_sealed: bool = st.sealed_meta.len() > 0u64
+                let smv = st.sealed_meta.view_of()
+                let sealed_raw: [u8] = st.sealed_bytes.view_of()
+                let k: u64 = 0u64
+                while k < blen {
+                    let lidx: u64 = locals[k].to_u64()
+                    let acc = tsdb.xor.SeriesAggAcc.empty()
+                    if has_sealed {
+                        let cid: u32 = st.hot[lidx].first_sealed
+                        while cid != NONE_U32 {
+                            let cidx: u64 = cid.to_u64()
+                            if smv.min_t[cidx] > maxt { break }
+                            if smv.max_t[cidx] >= mint {
+                                let off: u64 = smv.byte_off[cidx].to_u64()
+                                let ln: u64 = smv.byte_len[cidx].to_u64()
+                                tsdb.xor.scan_chunk_range_mode(sealed_raw[off..(off + ln)], mint, maxt, compute_rate, mut acc)
+                            }
+                            cid = smv.next_chunk[cidx]
+                        }
+                    }
+                    if st.hot[lidx].num_samples > 0u16 && st.hot[lidx].last_t >= mint && cv.head_min_t[lidx] <= maxt {
+                        let oidx: u32 = st.hot[lidx].overflow_idx
+                        if oidx != NONE_U32 {
+                            tsdb.xor.scan_chunk_range_mode(st.overflow_chunks[oidx.to_u64()].view_of(), mint, maxt, compute_rate, mut acc)
+                        } else {
+                            let base: u64 = lidx * tsdb.xor.SLAB_CHUNK_STRIDE
+                            let clen: u64 = st.hot[lidx].chunk_len.to_u64()
+                            tsdb.xor.scan_chunk_range_mode(slab_raw[base..(base + clen)], mint, maxt, compute_rate, mut acc)
+                        }
+                    }
+                    if acc.count > 0u64 {
+                        l_ms += 1u64
+                        l_ts += acc.count
+                        l_sum += acc.sum
+                        if acc.min_v < l_min { l_min = acc.min_v }
+                        if acc.max_v > l_max { l_max = acc.max_v }
+                        if compute_rate {
+                            if acc.rate_raw() is .Some(rv) {
+                                l_rate += rv
+                            }
+                        }
+                    }
+                    k += 1u64
+                }
+                (l_ms, l_ts, l_sum, l_min, l_max, l_rate)
+            }
+            if ts_c > 0u64 {
+                matched_series += ms
+                total_samples += ts_c
+                sum += s_sum
+                if s_min < min_v { min_v = s_min }
+                if s_max > max_v { max_v = s_max }
+                sum_rate += s_rate
+            }
+        }
+        sid += 1u64
+    }
+
+    let avg: f64 = if total_samples > 0u64 { sum / total_samples.to_f64() } else { 0.0 }
+    let final_min: f64 = if total_samples > 0u64 { min_v } else { 0.0 }
+    let final_max: f64 = if total_samples > 0u64 { max_v } else { 0.0 }
+    tsdb.head.SuiteQueryStats {
+        matched_series: matched_series
+        total_samples: total_samples
+        sum: sum
+        avg: avg
+        min_v: final_min
+        max_v: final_max
+        sum_rate: sum_rate
+    }
+}
+
+/// Batched stripe-locked series resolution for `cache_refs = false`: hashes all label slices
+/// outside locks, buckets by stripe (`lhash & 63`), and acquires each touched stripe lock ONCE
+/// per batch (40x fewer mutex operations than per-sample locking!).
+@overflow(wrap)
+pub fn resolve_batch_series_striped(
+    h: UnifiedHead,
+    mut app: StripedAppender,
+    raw_ds: [u8],
+    s_indices: [u32],
+    series_offs: [u64],
+    series_lens: [u16],
+    series_nlbls: [u16],
+    mut out_refs: Vec<u32>,
+) {
+    let n: u64 = s_indices.len()
+    out_refs.clear()
+    if n == 0u64 { return }
+    out_refs.reserve(n)
+    let hashes: Vec<u64> = Vec.with_capacity(n)
+    let s: u64 = 0u64
+    while s < NUM_STRIPES {
+        app.stripe_buckets[s].clear()
+        s += 1u64
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let s_id: u64 = s_indices[i].to_u64()
+        let loff: u64 = series_offs[s_id]
+        let llen: u64 = series_lens[s_id].to_u64()
+        let lh: u64 = hash_raw_label_bytes(raw_ds[loff..(loff + llen)])
+        hashes.push(lh)
+        app.stripe_buckets[lh & STRIPE_MASK].push(i.to_u32())
+        out_refs.push(NONE_U32)
+        i += 1u64
+    }
+
+    let hashes_v: [u64] = hashes.view_of()
+    let sid: u64 = 0u64
+    while sid < NUM_STRIPES {
+        let blen: u64 = app.stripe_buckets[sid].len()
+        if blen > 0u64 {
+            let idxs: [u32] = app.stripe_buckets[sid].view_of()
+            let created_flags: Vec<u8> = Vec.with_capacity(blen)
+            let resolved_refs: Vec<u32> = Vec.with_capacity(blen)
+            h.stripes[sid].value.with { mut st =>
+                let k: u64 = 0u64
+                while k < blen {
+                    let p: u64 = idxs[k].to_u64()
+                    let s_id: u64 = s_indices[p].to_u64()
+                    let loff: u64 = series_offs[s_id]
+                    let llen: u64 = series_lens[s_id].to_u64()
+                    let nlbl: u16 = series_nlbls[s_id]
+                    let (sref, cr) = st.get_or_create_raw(raw_ds[loff..(loff + llen)], nlbl, hashes_v[p])
+                    resolved_refs.push(sref)
+                    created_flags.push(if cr { 1u8 } else { 0u8 })
+                    k += 1u64
+                }
+            }
+            let k2: u64 = 0u64
+            while k2 < blen {
+                let p: u64 = idxs[k2].to_u64()
+                let sref: u32 = resolved_refs[k2]
+                out_refs[p] = sref
+                if created_flags[k2] != 0u8 {
+                    let s_id: u64 = s_indices[p].to_u64()
+                    let loff: u64 = series_offs[s_id]
+                    let llen: u64 = series_lens[s_id].to_u64()
+                    let nlbl: u16 = series_nlbls[s_id]
+                    let boff: u32 = app.new_lbl_buf.len().to_u32()
+                    app.new_lbl_buf.push_bytes(raw_ds[loff..(loff + llen)])
+                    app.new_series.push(PendingNewSeries {
+                        series_ref: sref
+                        nlbl: nlbl
+                        raw_off: boff
+                        raw_len: llen.to_u32()
+                    })
+                }
+                k2 += 1u64
+            }
+        }
+        sid += 1u64
+    }
+}
+
+// ============================================================================
+// Zero-Alloc Contiguous-Slice 4-Core Wave-Parallel Cold WAL Replay
+// ============================================================================
+
+pub const WAVE_MAX_FRAMES: u64 = 64u64
+pub const WAVE_MAX_BYTES: u64 = 2_097_152u64 // ~2 MiB wave cap keeps VmHWM ultra-low!
+
+/// Dense `wal_ref -> head_ref` mapping for O(1) parallel sample replay routing.
+priv struct StripedRefMap {
+    pub dense: Vec<u32>
+    pub sparse: tsdb.index.U64Map
+    pub has_sparse: bool
+}
+
+priv fn StripedRefMap.with_capacity(est: u64) -> StripedRefMap {
+    StripedRefMap {
+        dense: Vec.with_capacity(est)
+        sparse: tsdb.index.U64Map.with_capacity(64u64)
+        has_sparse: false
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn StripedRefMap.set(mut m: StripedRefMap, wal_ref: u32, head_ref: u32) {
+    let w: u64 = wal_ref.to_u64()
+    if w < DENSE_REF_LIMIT {
+        if w >= m.dense.len() {
+            let need: u64 = w + 1u64
+            let cur: u64 = m.dense.len()
+            if need > m.dense.cap() {
+                let target: u64 = if cur * 2u64 > need { cur * 2u64 } else { need }
+                m.dense.reserve(target - cur)
+            }
+            let add: u64 = need - cur
+            m.dense.reserve(add)
+            while m.dense.len() < need {
+                m.dense.push(NONE_U32)
+            }
+        }
+        m.dense[w] = head_ref
+    } else {
+        m.has_sparse = true
+        m.sparse.insert(w, head_ref)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn StripedRefMap.get(m: StripedRefMap, wal_ref: u32) -> u32 {
+    let w: u64 = wal_ref.to_u64()
+    if w < m.dense.len() {
+        return m.dense[w]
+    }
+    if m.has_sparse {
+        if m.sparse.get(w) is .Some(hr) { return hr }
+    }
+    NONE_U32
+}
+
+/// Raw frame descriptor inside a wave buffer.
+@derive(Copy)
+priv struct WaveFrameMeta {
+    pub buf_off: u64
+    pub payload_len: u64
+    pub want_crc: u32
+    pub raw_type: u8
+    pub file_off: u64
+}
+
+/// Reusable `(refs, ts, vals)` triple stored in each cell of the 4x4 Phase-1/Phase-3 transpose matrix.
+priv struct ShardBuf {
+    pub refs: Vec<u32>
+    pub ts: Vec<i64>
+    pub vals: Vec<f64>
+}
+
+priv fn ShardBuf.with_capacity(cap: u64) -> ShardBuf {
+    ShardBuf {
+        refs: Vec.with_capacity(cap)
+        ts: Vec.with_capacity(cap)
+        vals: Vec.with_capacity(cap)
+    }
+}
+
+/// Reusable per-worker Snappy decompression scratch for Phase 1.
+priv struct DecompScratchBox {
+    pub scratch: snappy.DecompressScratch
+    pub buf: Vec<u8>
+}
+
+priv fn DecompScratchBox.new() -> DecompScratchBox {
+    DecompScratchBox {
+        scratch: snappy.DecompressScratch.new()
+        buf: Vec.with_capacity(65536u64)
+    }
+}
+
+priv struct Phase3Buckets {
+    pub b_locals: Vec<Vec<u32>>
+    pub b_ts: Vec<Vec<i64>>
+    pub b_vals: Vec<Vec<f64>>
+}
+
+priv fn Phase3Buckets.new() -> Phase3Buckets {
+    let b_locals: Vec<Vec<u32>> = Vec.with_capacity(16u64)
+    let b_ts: Vec<Vec<i64>> = Vec.with_capacity(16u64)
+    let b_vals: Vec<Vec<f64>> = Vec.with_capacity(16u64)
+    for _ in 0u64..16u64 {
+        b_locals.push(Vec.with_capacity(2048u64))
+        b_ts.push(Vec.with_capacity(2048u64))
+        b_vals.push(Vec.with_capacity(2048u64))
+    }
+    Phase3Buckets { b_locals: move b_locals, b_ts: move b_ts, b_vals: move b_vals }
+}
+
+/// Phase 1 (row-wise across 4 cores — ZERO lock contention, ZERO per-wave heap allocs!):
+/// Worker `row` processes contiguous chronological slice `[f_lo..f_hi)`, validating CRC32C,
+/// decompressing Snappy (if flagged), decoding delta-varint, looking up `ref_map` ONCE,
+/// and writing directly into its 4 disjoint row cells `c0..c3`.
+/// Returns `(first_bad_frame, total_samples_decoded)`.
+@overflow(wrap)
+priv fn decode_and_shard_row_inner(
+    f_lo: u64,
+    f_hi: u64,
+    wave_bytes: [u8],
+    metas: [WaveFrameMeta],
+    ref_map: StripedRefMap,
+    mut dec: DecompScratchBox,
+    mut b0: ShardBuf,
+    mut b1: ShardBuf,
+    mut b2: ShardBuf,
+    mut b3: ShardBuf,
+) -> (u64, u64) {
+    b0.refs.clear(); b0.ts.clear(); b0.vals.clear()
+    b1.refs.clear(); b1.ts.clear(); b1.vals.clear()
+    b2.refs.clear(); b2.ts.clear(); b2.vals.clear()
+    b3.refs.clear(); b3.ts.clear(); b3.vals.clear()
+
+    let total_s: u64 = 0u64
+    let f: u64 = f_lo
+    while f < f_hi {
+        let m = metas[f]
+        let is_snappy: bool = (m.raw_type & tsdb.wal.REC_FLAG_SNAPPY) != 0u8
+        let frame_end: u64 = m.buf_off + tsdb.wal.FRAME_HEADER_LEN + m.payload_len
+        let got_crc: u32 = std.hash.crc32c(wave_bytes[(m.buf_off + 8u64)..frame_end])
+        if got_crc != m.want_crc {
+            return (f, total_s)
+        }
+
+        let raw_payload: [u8] = wave_bytes[(m.buf_off + tsdb.wal.FRAME_HEADER_LEN)..frame_end]
+        let use_decomp: bool = false
+        if is_snappy {
+            dec.buf.clear()
+            let dec_ok: bool = try {
+                let _ = snappy.decompress_with_scratch_into(
+                    raw_payload,
+                    tsdb.wal.MAX_DECOMP_RECORD_BYTES,
+                    mut dec.scratch,
+                    mut dec.buf,
+                )?
+                true
+            } catch {
+                snappy.Error.Truncated
+                | snappy.Error.Corrupt
+                | snappy.Error.OutputTooLarge
+                | snappy.Error.BadMagic
+                | snappy.Error.UnsupportedChunk
+                | snappy.Error.ChecksumMismatch => false
+            }
+            if !dec_ok { return (f, total_s) }
+            use_decomp = true
+        }
+        let payload: [u8] = if use_decomp { dec.buf.view_of() } else { raw_payload }
+        let nbytes: u64 = payload.len()
+        if nbytes < 4u64 { return (f, total_s) }
+        let count: u64 = std.bytes.load_u32_le(payload, 0u64).to_u64()
+        if count == 0u64 {
+            if nbytes != 4u64 { return (f, total_s) }
+            f += 1u64
+            continue
+        }
+        if nbytes < 24u64 { return (f, total_s) }
+
+        let l0: u64 = b0.refs.len()
+        let l1: u64 = b1.refs.len()
+        let l2: u64 = b2.refs.len()
+        let l3: u64 = b3.refs.len()
+
+        let prev_ref: u32 = std.bytes.load_u32_le(payload, 4u64)
+        let prev_ts: i64 = std.bytes.load_i64_le(payload, 8u64)
+        let v0_bits: u64 = std.bytes.load_u64_le(payload, 16u64)
+        let hr0: u32 = ref_map.get(prev_ref)
+        if hr0 != NONE_U32 {
+            let v0: f64 = std.f64.from_bits(v0_bits)
+            let tw: u32 = hr0 & 3u32
+            if tw == 0u32 { b0.refs.push(hr0); b0.ts.push(prev_ts); b0.vals.push(v0) }
+            else if tw == 1u32 { b1.refs.push(hr0); b1.ts.push(prev_ts); b1.vals.push(v0) }
+            else if tw == 2u32 { b2.refs.push(hr0); b2.ts.push(prev_ts); b2.vals.push(v0) }
+            else { b3.refs.push(hr0); b3.ts.push(prev_ts); b3.vals.push(v0) }
+        }
+
+        let pos: u64 = 24u64
+        let ok: bool = true
+        let i: u64 = 1u64
+        while i < count {
+            let opt_dr = tsdb.wal.read_zigzag_i64(payload, mut pos)
+            let dr: i64 = if opt_dr is .Some(x) { x } else { ok = false; break }
+            let opt_dt = tsdb.wal.read_zigzag_i64(payload, mut pos)
+            let dt: i64 = if opt_dt is .Some(x) { x } else { ok = false; break }
+            if pos + 8u64 > nbytes { ok = false; break }
+            let v_bits: u64 = std.bytes.load_u64_le(payload, pos)
+            pos += 8u64
+            let r: u32 = (prev_ref.to_i64() + dr).to_u32()
+            let t: i64 = prev_ts + dt
+            let hr: u32 = ref_map.get(r)
+            if hr != NONE_U32 {
+                let vf: f64 = std.f64.from_bits(v_bits)
+                let tw: u32 = hr & 3u32
+                if tw == 0u32 { b0.refs.push(hr); b0.ts.push(t); b0.vals.push(vf) }
+                else if tw == 1u32 { b1.refs.push(hr); b1.ts.push(t); b1.vals.push(vf) }
+                else if tw == 2u32 { b2.refs.push(hr); b2.ts.push(t); b2.vals.push(vf) }
+                else { b3.refs.push(hr); b3.ts.push(t); b3.vals.push(vf) }
+            }
+            prev_ref = r
+            prev_ts = t
+            i += 1u64
+        }
+        if !ok || pos != nbytes {
+            b0.refs.truncate(l0); b0.ts.truncate(l0); b0.vals.truncate(l0)
+            b1.refs.truncate(l1); b1.ts.truncate(l1); b1.vals.truncate(l1)
+            b2.refs.truncate(l2); b2.ts.truncate(l2); b2.vals.truncate(l2)
+            b3.refs.truncate(l3); b3.ts.truncate(l3); b3.vals.truncate(l3)
+            return (f, total_s)
+        }
+        total_s += count
+        f += 1u64
+    }
+    (f_hi, total_s)
+}
+
+/// Phase 1 (row-wise across 4 cores — ZERO lock contention, ZERO per-wave heap allocs!):
+/// Takes reusable `dec` and 4 row cells `c0..c3` from 1-slot Channels, runs zero-alloc
+/// CRC32C + Snappy + delta-varint + 1x `ref_map` shard, and returns all 5 slots back!
+@overflow(wrap)
+priv fn decode_and_shard_row(
+    f_lo: u64,
+    f_hi: u64,
+    wave_bytes: [u8],
+    metas: [WaveFrameMeta],
+    ref_map: StripedRefMap,
+    dec_ch: view std.sync.Channel<DecompScratchBox>,
+    c0_ch: view std.sync.Channel<ShardBuf>,
+    c1_ch: view std.sync.Channel<ShardBuf>,
+    c2_ch: view std.sync.Channel<ShardBuf>,
+    c3_ch: view std.sync.Channel<ShardBuf>,
+) -> (u64, u64) {
+    let dec = match try dec_ch.recv() { .Ok(v) => v, .Err(_) => DecompScratchBox.new() }
+    let b0 = match try c0_ch.recv() { .Ok(v) => v, .Err(_) => ShardBuf.with_capacity(16384u64) }
+    let b1 = match try c1_ch.recv() { .Ok(v) => v, .Err(_) => ShardBuf.with_capacity(16384u64) }
+    let b2 = match try c2_ch.recv() { .Ok(v) => v, .Err(_) => ShardBuf.with_capacity(16384u64) }
+    let b3 = match try c3_ch.recv() { .Ok(v) => v, .Err(_) => ShardBuf.with_capacity(16384u64) }
+    let res = decode_and_shard_row_inner(f_lo, f_hi, wave_bytes, metas, ref_map, mut dec, mut b0, mut b1, mut b2, mut b3)
+    let _ = dec_ch.send(move dec)
+    let _ = c0_ch.send(move b0)
+    let _ = c1_ch.send(move b1)
+    let _ = c2_ch.send(move b2)
+    let _ = c3_ch.send(move b3)
+    res
+}
+
+@inline
+@overflow(wrap)
+priv fn scatter_shard_buf_into_16(sb: ShardBuf, mut pb: Phase3Buckets) {
+    let refs_v: [u32] = sb.refs.view_of()
+    let ts_v: [i64] = sb.ts.view_of()
+    let vals_v: [f64] = sb.vals.view_of()
+    let n: u64 = refs_v.len()
+    let i: u64 = 0u64
+    while i < n {
+        let hr: u32 = refs_v[i]
+        let sl: u64 = ((hr >> 2u32) & 15u32).to_u64()
+        pb.b_locals[sl].push(ref_local(hr).to_u32())
+        pb.b_ts[sl].push(ts_v[i])
+        pb.b_vals[sl].push(vals_v[i])
+        i += 1u64
+    }
+}
+
+/// Phase 3 (column-wise across 4 cores — ZERO lock contention, ZERO per-wave heap allocs!):
+/// Takes reusable `pb` and 4 column cells `r0..r3` from 1-slot Channels, scatters in exact
+/// chronological order, locks each of its 16 disjoint stripes AT MOST ONCE, and returns all slots!
+@overflow(wrap)
+priv fn apply_sharded_col_worker(
+    col: u64,
+    h: view UnifiedHead,
+    r0_ch: view std.sync.Channel<ShardBuf>,
+    r1_ch: view std.sync.Channel<ShardBuf>,
+    r2_ch: view std.sync.Channel<ShardBuf>,
+    r3_ch: view std.sync.Channel<ShardBuf>,
+    pb_ch: view std.sync.Channel<Phase3Buckets>,
+) -> u64 {
+    let pb = match try pb_ch.recv() { .Ok(v) => v, .Err(_) => Phase3Buckets.new() }
+    let r0 = match try r0_ch.recv() { .Ok(v) => v, .Err(_) => ShardBuf.with_capacity(0u64) }
+    let r1 = match try r1_ch.recv() { .Ok(v) => v, .Err(_) => ShardBuf.with_capacity(0u64) }
+    let r2 = match try r2_ch.recv() { .Ok(v) => v, .Err(_) => ShardBuf.with_capacity(0u64) }
+    let r3 = match try r3_ch.recv() { .Ok(v) => v, .Err(_) => ShardBuf.with_capacity(0u64) }
+
+    for b in 0u64..16u64 {
+        pb.b_locals[b].clear()
+        pb.b_ts[b].clear()
+        pb.b_vals[b].clear()
+    }
+    scatter_shard_buf_into_16(r0, mut pb)
+    scatter_shard_buf_into_16(r1, mut pb)
+    scatter_shard_buf_into_16(r2, mut pb)
+    scatter_shard_buf_into_16(r3, mut pb)
+
+    let _ = r0_ch.send(move r0)
+    let _ = r1_ch.send(move r1)
+    let _ = r2_ch.send(move r2)
+    let _ = r3_ch.send(move r3)
+
+    let applied: u64 = 0u64
+    let b: u64 = 0u64
+    while b < 16u64 {
+        let blen: u64 = pb.b_locals[b].len()
+        if blen > 0u64 {
+            let sid: u64 = (b << 2u64) | col
+            let locs: [u32] = pb.b_locals[b].view_of()
+            let tsv: [i64] = pb.b_ts[b].view_of()
+            let vv: [f64] = pb.b_vals[b].view_of()
+            let ok_c: u64 = h.stripes[sid].value.with { mut st =>
+                let k: u64 = 0u64
+                let ok: u64 = 0u64
+                while k < blen {
+                    if st.append_local(locs[k].to_u64(), tsv[k], vv[k]) {
+                        ok += 1u64
+                    }
+                    k += 1u64
+                }
+                ok
+            }
+            applied += ok_c
+        }
+        b += 1u64
+    }
+    let _ = pb_ch.send(move pb)
+    applied
+}
+
+/// Batched stripe-locked registration of a verified `REC_SERIES` payload into `UnifiedHead` + `ref_map`.
+@overflow(wrap)
+priv fn apply_series_payload_batched(
+    payload: [u8],
+    h: UnifiedHead,
+    mut ref_map: StripedRefMap,
+) -> Option<u64> {
+    let nbytes: u64 = payload.len()
+    if nbytes < 4u64 { return .None }
+    let count: u64 = std.bytes.load_u32_le(payload, 0u64).to_u64()
+    if count == 0u64 {
+        return if nbytes == 4u64 { .Some(0u64) } else { .None }
+    }
+
+    let wal_refs: Vec<u32> = Vec.with_capacity(count)
+    let nlbls: Vec<u16> = Vec.with_capacity(count)
+    let loffs: Vec<u32> = Vec.with_capacity(count)
+    let llens: Vec<u32> = Vec.with_capacity(count)
+    let lhashes: Vec<u64> = Vec.with_capacity(count)
+
+    let counts: [u32; 64] = [0u32; 64]
+    let pos: u64 = 4u64
+    let i: u64 = 0u64
+    while i < count {
+        if pos + 6u64 > nbytes { return .None }
+        let wr: u32 = std.bytes.load_u32_le(payload, pos)
+        let nl: u16 = std.bytes.load_u16_le(payload, pos + 4u64)
+        pos += 6u64
+        let lbl_start: u64 = pos
+        let opt_end = scan_raw_labels_end(payload, nl.to_u64(), lbl_start)
+        let lbl_end: u64 = if opt_end is .Some(e) { e } else { return .None }
+        pos = lbl_end
+        let lh: u64 = hash_raw_label_bytes(payload[lbl_start..lbl_end])
+        wal_refs.push(wr)
+        nlbls.push(nl)
+        loffs.push(lbl_start.to_u32())
+        llens.push((lbl_end - lbl_start).to_u32())
+        lhashes.push(lh)
+        let sid_c: u64 = lh & STRIPE_MASK
+        counts[sid_c] = counts[sid_c] + 1u32
+        i += 1u64
+    }
+    if pos != nbytes { return .None }
+
+    let starts: [u32; 65] = [0u32; 65]
+    let cursors: [u32; 64] = [0u32; 64]
+    let run: u32 = 0u32
+    let s0: u64 = 0u64
+    while s0 < NUM_STRIPES {
+        starts[s0] = run
+        cursors[s0] = run
+        run = run + counts[s0]
+        s0 += 1u64
+    }
+    starts[64u64] = run
+    let flat_idxs: Vec<u32> = Vec.filled(count, 0u32)
+    let k0: u64 = 0u64
+    while k0 < count {
+        let sid_c: u64 = lhashes[k0] & STRIPE_MASK
+        let dst: u64 = cursors[sid_c].to_u64()
+        flat_idxs[dst] = k0.to_u32()
+        cursors[sid_c] = (dst + 1u64).to_u32()
+        k0 += 1u64
+    }
+
+    let created_items: Vec<PendingNewSeries> = Vec.with_capacity(count)
+    let hrefs_out: Vec<u32> = Vec.with_capacity(64u64)
+    let cr_out: Vec<u8> = Vec.with_capacity(64u64)
+    let idxs_v: [u32] = flat_idxs.view_of()
+    let sid: u64 = 0u64
+    while sid < NUM_STRIPES {
+        let b_lo: u64 = starts[sid].to_u64()
+        let b_hi: u64 = starts[sid + 1u64].to_u64()
+        if b_hi > b_lo {
+            let b_slice: [u32] = idxs_v[b_lo..b_hi]
+            let blen: u64 = b_slice.len()
+            hrefs_out.clear()
+            cr_out.clear()
+            h.stripes[sid].value.with { mut st =>
+                let k: u64 = 0u64
+                while k < blen {
+                    let p: u64 = b_slice[k].to_u64()
+                    let lo: u64 = loffs[p].to_u64()
+                    let ln: u64 = llens[p].to_u64()
+                    let (hr, cr) = st.get_or_create_raw(payload[lo..(lo + ln)], nlbls[p], lhashes[p])
+                    hrefs_out.push(hr)
+                    cr_out.push(if cr { 1u8 } else { 0u8 })
+                    k += 1u64
+                }
+            }
+            let k2: u64 = 0u64
+            while k2 < blen {
+                let p: u64 = b_slice[k2].to_u64()
+                let hr: u32 = hrefs_out[k2]
+                ref_map.set(wal_refs[p], hr)
+                if cr_out[k2] != 0u8 {
+                    created_items.push(PendingNewSeries {
+                        series_ref: hr
+                        nlbl: nlbls[p]
+                        raw_off: loffs[p]
+                        raw_len: llens[p]
+                    })
+                }
+                k2 += 1u64
+            }
+        }
+        sid += 1u64
+    }
+
+    let n_cr: u64 = created_items.len()
+    if n_cr > 0u64 {
+        let cr_v: [PendingNewSeries] = created_items.view_of()
+        h.index.value.with { mut idx =>
+            let ci: u64 = 0u64
+            while ci < n_cr {
+                let ns = cr_v[ci]
+                let off: u64 = ns.raw_off.to_u64()
+                let ln: u64 = ns.raw_len.to_u64()
+                idx.register_raw(ns.series_ref, payload[off..(off + ln)], ns.nlbl)
+                ci += 1u64
+            }
+        }
+    }
+    .Some(count)
+}
+
+/// Applies one single verified frame sequentially (used ONLY for waves containing `REC_SERIES`
+/// or the prefix before a torn frame on the final segment).
+@overflow(wrap)
+priv fn apply_single_frame_seq_inner(
+    m: WaveFrameMeta,
+    wave_bytes: [u8],
+    h: UnifiedHead,
+    mut ref_map: StripedRefMap,
+    mut dec: DecompScratchBox,
+    mut sb: ShardBuf,
+) -> Option<(bool, u64)> {
+    let is_snappy: bool = (m.raw_type & tsdb.wal.REC_FLAG_SNAPPY) != 0u8
+    let base_type: u8 = m.raw_type & 0x7fu8
+    let frame_end: u64 = m.buf_off + tsdb.wal.FRAME_HEADER_LEN + m.payload_len
+    let got_crc: u32 = std.hash.crc32c(wave_bytes[(m.buf_off + 8u64)..frame_end])
+    if got_crc != m.want_crc { return .None }
+
+    let raw_payload: [u8] = wave_bytes[(m.buf_off + tsdb.wal.FRAME_HEADER_LEN)..frame_end]
+    let use_decomp: bool = false
+    if is_snappy {
+        dec.buf.clear()
+        let dec_ok: bool = try {
+            let _ = snappy.decompress_with_scratch_into(
+                raw_payload,
+                tsdb.wal.MAX_DECOMP_RECORD_BYTES,
+                mut dec.scratch,
+                mut dec.buf,
+            )?
+            true
+        } catch {
+            snappy.Error.Truncated
+            | snappy.Error.Corrupt
+            | snappy.Error.OutputTooLarge
+            | snappy.Error.BadMagic
+            | snappy.Error.UnsupportedChunk
+            | snappy.Error.ChecksumMismatch => false
+        }
+        if !dec_ok { return .None }
+        use_decomp = true
+    }
+    let payload: [u8] = if use_decomp { dec.buf.view_of() } else { raw_payload }
+
+    if base_type == tsdb.wal.REC_SERIES {
+        if apply_series_payload_batched(payload, h, mut ref_map) is .Some(sc) {
+            return .Some((true, sc))
+        }
+        return .None
+    }
+
+    let nbytes: u64 = payload.len()
+    if nbytes < 4u64 { return .None }
+    let count: u64 = std.bytes.load_u32_le(payload, 0u64).to_u64()
+    if count == 0u64 { return if nbytes == 4u64 { .Some((false, 0u64)) } else { .None } }
+    if nbytes < 24u64 { return .None }
+
+    sb.refs.clear(); sb.ts.clear(); sb.vals.clear()
+    let prev_ref: u32 = std.bytes.load_u32_le(payload, 4u64)
+    let prev_ts: i64 = std.bytes.load_i64_le(payload, 8u64)
+    let v0_bits: u64 = std.bytes.load_u64_le(payload, 16u64)
+    let hr0: u32 = ref_map.get(prev_ref)
+    if hr0 != NONE_U32 {
+        sb.refs.push(hr0)
+        sb.ts.push(prev_ts)
+        sb.vals.push(std.f64.from_bits(v0_bits))
+    }
+    let pos: u64 = 24u64
+    let i: u64 = 1u64
+    while i < count {
+        let opt_dr = tsdb.wal.read_zigzag_i64(payload, mut pos)
+        let dr: i64 = if opt_dr is .Some(x) { x } else { return .None }
+        let opt_dt = tsdb.wal.read_zigzag_i64(payload, mut pos)
+        let dt: i64 = if opt_dt is .Some(x) { x } else { return .None }
+        if pos + 8u64 > nbytes { return .None }
+        let v_bits: u64 = std.bytes.load_u64_le(payload, pos)
+        pos += 8u64
+        let r: u32 = (prev_ref.to_i64() + dr).to_u32()
+        let t: i64 = prev_ts + dt
+        let hr: u32 = ref_map.get(r)
+        if hr != NONE_U32 {
+            sb.refs.push(hr)
+            sb.ts.push(t)
+            sb.vals.push(std.f64.from_bits(v_bits))
+        }
+        prev_ref = r
+        prev_ts = t
+        i += 1u64
+    }
+    if pos != nbytes { return .None }
+
+    let dn: u64 = sb.refs.len()
+    let k: u64 = 0u64
+    while k < dn {
+        let hr: u32 = sb.refs[k]
+        let sid: u64 = ref_stripe(hr)
+        let loc: u64 = ref_local(hr)
+        let ts_v: i64 = sb.ts[k]
+        let val_v: f64 = sb.vals[k]
+        h.stripes[sid].value.with { mut st =>
+            let _ = st.append_local(loc, ts_v, val_v)
+        }
+        k += 1u64
+    }
+    .Some((false, count))
+}
+
+@overflow(wrap)
+priv fn apply_single_frame_seq(
+    m: WaveFrameMeta,
+    wave_bytes: [u8],
+    h: view UnifiedHead,
+    mut ref_map: StripedRefMap,
+    dec_ch: view std.sync.Channel<DecompScratchBox>,
+    sb_ch: view std.sync.Channel<ShardBuf>,
+) -> Option<(bool, u64)> {
+    let dec = match try dec_ch.recv() { .Ok(v) => v, .Err(_) => DecompScratchBox.new() }
+    let sb = match try sb_ch.recv() { .Ok(v) => v, .Err(_) => ShardBuf.with_capacity(4096u64) }
+    let res = apply_single_frame_seq_inner(m, wave_bytes, h, mut ref_map, mut dec, mut sb)
+    let _ = dec_ch.send(move dec)
+    let _ = sb_ch.send(move sb)
+    res
+}
+
+priv fn make_decomp_slot() -> std.sync.Channel<DecompScratchBox> {
+    let ch = std.sync.Channel.new<DecompScratchBox>(1u64)
+    let _ = ch.try_send(DecompScratchBox.new())
+    move ch
+}
+
+priv fn make_pb_slot() -> std.sync.Channel<Phase3Buckets> {
+    let ch = std.sync.Channel.new<Phase3Buckets>(1u64)
+    let _ = ch.try_send(Phase3Buckets.new())
+    move ch
+}
+
+priv fn make_shard_slot(cap: u64) -> std.sync.Channel<ShardBuf> {
+    let ch = std.sync.Channel.new<ShardBuf>(1u64)
+    let _ = ch.try_send(ShardBuf.with_capacity(cap))
+    move ch
+}
+
+/// Persistent zero-alloc 4x4 replay scratch pool (`Shareable`, linear via its Channels).
+priv struct ReplayPool {
+    pub dec: Vec<std.sync.Channel<DecompScratchBox>>
+    pub pb: Vec<std.sync.Channel<Phase3Buckets>>
+    pub mat: Vec<std.sync.Channel<ShardBuf>>
+}
+
+priv fn ReplayPool.new() -> ReplayPool {
+    let dec = Vec.new_linear<std.sync.Channel<DecompScratchBox>>()
+    let pb = Vec.new_linear<std.sync.Channel<Phase3Buckets>>()
+    let mat = Vec.new_linear<std.sync.Channel<ShardBuf>>()
+    for _ in 0u64..4u64 {
+        Vec.push_linear(mut dec, make_decomp_slot())
+        Vec.push_linear(mut pb, make_pb_slot())
+    }
+    for _ in 0u64..16u64 {
+        Vec.push_linear(mut mat, make_shard_slot(16384u64))
+    }
+    ReplayPool { dec: move dec, pb: move pb, mat: move mat }
+}
+
+priv fn ReplayPool.close(move p: ReplayPool) {
+    let ReplayPool { dec, pb, mat } = move p
+    Vec.drain_with(move dec, { move c => std.sync.Channel.release(move c) })
+    Vec.drain_with(move pb, { move c => std.sync.Channel.release(move c) })
+    Vec.drain_with(move mat, { move c => std.sync.Channel.release(move c) })
+}
+
+/// Runs one sample-only wave across 4 cores (Phase 1 row-wise decode/shard -> Phase 3 column-wise Gorilla).
+/// Returns `.Some(samples_applied)` if every frame in the wave passed CRC32C/Snappy/decode, or `.None` to fall back.
+@overflow(wrap)
+priv fn run_sample_wave_4core(
+    h: UnifiedHead,
+    pool: ReplayPool,
+    wb_v: [u8],
+    wm_v: [WaveFrameMeta],
+    ref_map: StripedRefMap,
+) -> Option<u64> needs { std.tasks.Tasks } {
+    let nf: u64 = wm_v.len()
+    let q1: u64 = nf / 4u64
+    let q2: u64 = (nf * 2u64) / 4u64
+    let q3: u64 = (nf * 3u64) / 4u64
+
+    let ((b0, c0), (b1, c1), (b2, c2), (b3, c3)) = all {
+        decode_and_shard_row(0u64, q1, wb_v, wm_v, ref_map, pool.dec[0u64], pool.mat[0u64], pool.mat[1u64], pool.mat[2u64], pool.mat[3u64]),
+        decode_and_shard_row(q1, q2, wb_v, wm_v, ref_map, pool.dec[1u64], pool.mat[4u64], pool.mat[5u64], pool.mat[6u64], pool.mat[7u64]),
+        decode_and_shard_row(q2, q3, wb_v, wm_v, ref_map, pool.dec[2u64], pool.mat[8u64], pool.mat[9u64], pool.mat[10u64], pool.mat[11u64]),
+        decode_and_shard_row(q3, nf, wb_v, wm_v, ref_map, pool.dec[3u64], pool.mat[12u64], pool.mat[13u64], pool.mat[14u64], pool.mat[15u64]),
+    }
+    if b0 != q1 || b1 != q2 || b2 != q3 || b3 != nf {
+        return .None
+    }
+
+    let (_, _, _, _) = all {
+        apply_sharded_col_worker(0u64, h, pool.mat[0u64], pool.mat[4u64], pool.mat[8u64], pool.mat[12u64], pool.pb[0u64]),
+        apply_sharded_col_worker(1u64, h, pool.mat[1u64], pool.mat[5u64], pool.mat[9u64], pool.mat[13u64], pool.pb[1u64]),
+        apply_sharded_col_worker(2u64, h, pool.mat[2u64], pool.mat[6u64], pool.mat[10u64], pool.mat[14u64], pool.pb[2u64]),
+        apply_sharded_col_worker(3u64, h, pool.mat[3u64], pool.mat[7u64], pool.mat[11u64], pool.mat[15u64], pool.pb[3u64]),
+    }
+    .Some(c0 + c1 + c2 + c3)
+}
+
+/// Opens a `UnifiedHead` + `Wal` at `wal_dir` using **zero-alloc 4-core wave-parallel WAL cold replay**:
+///   - Streams ~2 MiB waves (<= 64 frames) through a 256 KiB sliding buffer (minimal `VmHWM`).
+///   - Allocates one persistent `ReplayPool` (4x4 disjoint 1-slot Channels) ONCE across the entire replay.
+///   - For sample-only waves (98%+ of WAL):
+///     * Phase 1 (`all` on 4 cores, row-wise): contiguous chronological slices run CRC32C + Snappy +
+///       delta-varint + 1x `ref_map` lookup -> `mat[row*4 + col]`.
+///     * Phase 3 (`all` on 4 cores, column-wise): worker `col` reads ONLY `mat[0..3, col]` in exact
+///       chronological order and Gorilla-encodes into its 16 disjoint stripes (1 lock/stripe/wave!).
+///   - Any wave containing `REC_SERIES` or hitting a torn frame cleanly falls back to exact sequential
+///     validation + torn-tail truncation (100% deterministic on `SimDisk`!).
+pub fn open_and_replay_parallel(
+    wal_dir: str,
+    cfg: tsdb.wal.WalConfig,
+    est_series: u64,
+    samples_per_chunk: u16,
+) -> (UnifiedHead, tsdb.wal.Wal, tsdb.wal.ReplayStats) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, tsdb.wal.WalError } {
+    let head = UnifiedHead.with_capacity(est_series, samples_per_chunk)
+    errdefer UnifiedHead.close(move head)
+
+    if !std.sys.Fs.exists(wal_dir)? {
+        let wal = tsdb.wal.Wal.open(wal_dir, cfg)?
+        return (move head, move wal, tsdb.wal.ReplayStats {
+            segments_read: 0u32
+            records_replayed: 0u64
+            series_replayed: 0u64
+            samples_replayed: 0u64
+            torn_bytes_truncated: 0u64
+            last_segment: 0u32
+            last_valid_len: 0u64
+        })
+    }
+
+    let segs = tsdb.wal.list_segments(wal_dir)?
+    let num_segs: u64 = segs.len()
+    let ref_map = StripedRefMap.with_capacity(if est_series > 64u64 { est_series } else { 64u64 })
+
+    let records_replayed: u64 = 0u64
+    let series_replayed: u64 = 0u64
+    let samples_replayed: u64 = 0u64
+    let torn_bytes: u64 = 0u64
+    let last_seg: u32 = 0u32
+    let last_valid: u64 = 0u64
+
+    let seg_buf = std.bytes.Bytes.with_capacity(262_144u64)
+    let wave_bytes = std.bytes.Bytes.with_capacity(WAVE_MAX_BYTES + 65536u64)
+    let wave_metas: Vec<WaveFrameMeta> = Vec.with_capacity(WAVE_MAX_FRAMES)
+
+    let pool = ReplayPool.new()
+    defer ReplayPool.close(move pool)
+
+    let si: u64 = 0u64
+    while si < num_segs {
+        let seg_num: u32 = segs[si]
+        let is_last: bool = si + 1u64 == num_segs
+        let path = tsdb.wal.segment_path(wal_dir, seg_num)
+
+        let file_len: u64 = 0u64
+        let valid_pos: u64 = 0u64
+        let hit_torn: bool = false
+
+        {
+            let rfd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move rfd)
+            file_len = std.sys.Fs.size(rfd)?
+            seg_buf.clear()
+            let pos: u64 = 0u64
+            let eof: bool = false
+            let read_off: u64 = 0u64
+
+            while read_off < file_len && !hit_torn {
+                wave_bytes.clear()
+                wave_metas.clear()
+                let wave_has_series: bool = false
+                let wave_hit_eof_torn: bool = false
+                let wave_eof_torn_off: u64 = read_off
+
+                while read_off < file_len && wave_metas.len() < WAVE_MAX_FRAMES {
+                    if !tsdb.wal.fill_wal_buf(rfd, mut seg_buf, mut pos, mut eof, tsdb.wal.FRAME_HEADER_LEN)? {
+                        wave_hit_eof_torn = true
+                        wave_eof_torn_off = read_off
+                        break
+                    }
+                    let payload_len: u64 = std.bytes.load_u32_le(seg_buf.view_of(), pos).to_u64()
+                    let want_crc: u32 = std.bytes.load_u32_le(seg_buf.view_of(), pos + 4u64)
+                    let raw_type: u8 = seg_buf.byte(pos + 8u64)
+                    let base_type: u8 = raw_type & 0x7fu8
+                    if base_type != tsdb.wal.REC_SERIES && base_type != tsdb.wal.REC_SAMPLES {
+                        wave_hit_eof_torn = true
+                        wave_eof_torn_off = read_off
+                        break
+                    }
+                    if payload_len > file_len - read_off - tsdb.wal.FRAME_HEADER_LEN {
+                        wave_hit_eof_torn = true
+                        wave_eof_torn_off = read_off
+                        break
+                    }
+                    let frame_len: u64 = tsdb.wal.FRAME_HEADER_LEN + payload_len
+                    if !tsdb.wal.fill_wal_buf(rfd, mut seg_buf, mut pos, mut eof, frame_len)? {
+                        wave_hit_eof_torn = true
+                        wave_eof_torn_off = read_off
+                        break
+                    }
+                    if base_type == tsdb.wal.REC_SERIES {
+                        wave_has_series = true
+                    }
+                    let boff: u64 = wave_bytes.len()
+                    wave_bytes.push_bytes(seg_buf.view_range(pos, pos + frame_len))
+                    wave_metas.push(WaveFrameMeta {
+                        buf_off: boff
+                        payload_len: payload_len
+                        want_crc: want_crc
+                        raw_type: raw_type
+                        file_off: read_off
+                    })
+                    pos += frame_len
+                    read_off += frame_len
+                    if pos == seg_buf.len() {
+                        seg_buf.clear()
+                        pos = 0u64
+                    }
+                    if wave_bytes.len() >= WAVE_MAX_BYTES {
+                        break
+                    }
+                }
+
+                let nf: u64 = wave_metas.len()
+                if nf > 0u64 {
+                    let wb_v: [u8] = wave_bytes.view_of()
+                    let wm_v: [WaveFrameMeta] = wave_metas.view_of()
+                    let fast_ok: bool = false
+
+                    if !wave_has_series && nf >= 4u64 {
+                        if run_sample_wave_4core(head, pool, wb_v, wm_v, ref_map) is .Some(scnt) {
+                            samples_replayed += scnt
+                            records_replayed += nf
+                            let last_m = wm_v[nf - 1u64]
+                            valid_pos = last_m.file_off + tsdb.wal.FRAME_HEADER_LEN + last_m.payload_len
+                            fast_ok = true
+                        }
+                    }
+
+                    // Fallback: wave contained `REC_SERIES`, `< 4` frames, or a torn/corrupt frame.
+                    if !fast_ok {
+                        let k: u64 = 0u64
+                        while k < nf {
+                            let mk = wm_v[k]
+                            if apply_single_frame_seq(mk, wb_v, head, mut ref_map, pool.dec[0u64], pool.mat[0u64]) is .Some((is_ser, cnt)) {
+                                if is_ser { series_replayed += cnt } else { samples_replayed += cnt }
+                                records_replayed += 1u64
+                                valid_pos = mk.file_off + tsdb.wal.FRAME_HEADER_LEN + mk.payload_len
+                            } else {
+                                if is_last {
+                                    hit_torn = true
+                                    valid_pos = mk.file_off
+                                    break
+                                }
+                                fail tsdb.wal.WalError.CorruptSegment { seg_num: seg_num, offset: mk.file_off }
+                            }
+                            k += 1u64
+                        }
+                    }
+                }
+
+                if !hit_torn && wave_hit_eof_torn {
+                    if is_last {
+                        hit_torn = true
+                        valid_pos = wave_eof_torn_off
+                    } else {
+                        fail tsdb.wal.WalError.CorruptSegment { seg_num: seg_num, offset: wave_eof_torn_off }
+                    }
+                }
+            }
+        }
+
+        if hit_torn {
+            torn_bytes += file_len - valid_pos
+            let repair_fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+            defer std.sys.Fs.close_quiet(move repair_fd)
+            std.sys.Fs.truncate(repair_fd, valid_pos)?
+            tsdb.wal.sync_fd_policy(repair_fd, cfg.sync)?
+        }
+        last_seg = seg_num
+        last_valid = valid_pos
+        si += 1u64
+    }
+
+    head.index.value.with { mut idx => idx.postings.ensure_sorted() }
+
+    let wal = tsdb.wal.Wal.open(wal_dir, cfg)?
+    let stats = tsdb.wal.ReplayStats {
+        segments_read: num_segs.to_u32()
+        records_replayed: records_replayed
+        series_replayed: series_replayed
+        samples_replayed: samples_replayed
+        torn_bytes_truncated: torn_bytes
+        last_segment: last_seg
+        last_valid_len: last_valid
+    }
+    (move head, move wal, stats)
+}

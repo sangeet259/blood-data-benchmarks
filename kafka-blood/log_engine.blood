@@ -1,0 +1,712 @@
+/// Direct Kafka v2 `.log` Segment Engine:
+///   1. `scan`: single- or multi-threaded mmap CRC-32C + zigzag-varint record scan + key-prefix filter.
+///   2. `compact`: faithful 2-pass Kafka `LogCleaner` compaction with a zero-per-key-allocation
+///      flat open-addressed offset map over the mmap'd input segment, emitting valid Kafka v2
+///      `.log` + `.index` segments.
+namespace kafka_blood
+
+@derive(Copy, Eq)
+pub struct CompactStats {
+    pub in_batches: u64 = 0u64,
+    pub in_records: u64 = 0u64,
+    pub out_batches: u64 = 0u64,
+    pub out_records: u64 = 0u64,
+    pub unique_keys: u64 = 0u64,
+    pub dropped_records: u64 = 0u64,
+    pub tombstones_dropped: u64 = 0u64,
+    pub in_bytes: u64 = 0u64,
+    pub out_bytes: u64 = 0u64,
+    pub out_base_offset: i64 = 0i64,
+}
+
+@derive(Copy)
+priv struct ChunkSpan {
+    start: u64,
+    end: u64,
+}
+
+// ============================================================================
+// Part 1: Single- and Multi-Threaded `.log` Scanner
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn merge_scan_stats(mut acc: ScanStats, part: ScanStats) {
+    acc.batches += part.batches
+    acc.records += part.records
+    acc.key_bytes += part.key_bytes
+    acc.val_bytes += part.val_bytes
+    acc.tombstones += part.tombstones
+    acc.matched += part.matched
+    if part.has_offsets {
+        if !acc.has_offsets {
+            acc.has_offsets = true
+            acc.first_offset = part.first_offset
+            acc.last_offset = part.last_offset
+        } else {
+            if part.first_offset < acc.first_offset { acc.first_offset = part.first_offset }
+            if part.last_offset > acc.last_offset { acc.last_offset = part.last_offset }
+        }
+    }
+}
+
+priv fn scan_range_bytes(
+    data: [u8],
+    start: u64,
+    end: u64,
+    key_prefix: [u8],
+    check_prefix: bool,
+) -> ScanStats fails { BatchError } {
+    let stats: ScanStats = ScanStats {}
+    let scratch: Vec<u8> = []
+    let pos: u64 = start
+    while pos < end {
+        pos = scan_one_batch(data, pos, key_prefix, check_prefix, mut stats, mut scratch)?
+    }
+    stats
+}
+
+/// Fast batch-framing index pass (reads only 4-byte `batchLength` per batch) to split `data`
+/// into batch-aligned chunks for parallel CRC-32C + record decoding.
+@overflow(wrap)
+priv fn split_batch_chunks(data: [u8], target_chunk_bytes: u64) -> Vec<ChunkSpan> fails { BatchError } {
+    let n: u64 = data.len()
+    let chunks: Vec<ChunkSpan> = []
+    let chunk_start: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        if n - pos < BATCH_HEADER_LEN { fail BatchError.Truncated }
+        let blen: i32 = read_i32_be(data, pos + 8u64)
+        if blen < BATCH_MIN_LENGTH { fail BatchError.InvalidLength }
+        let total: u64 = 12u64 + blen.to_u64()
+        if total > MAX_BATCH_BYTES { fail BatchError.InvalidLength }
+        if total > n - pos { fail BatchError.Truncated }
+        pos += total
+        if pos - chunk_start >= target_chunk_bytes {
+            chunks.push(ChunkSpan { start: chunk_start, end: pos })
+            chunk_start = pos
+        }
+    }
+    if chunk_start < n {
+        chunks.push(ChunkSpan { start: chunk_start, end: n })
+    }
+    chunks
+}
+
+priv fn scan_worker(
+    data: [u8],
+    chunks: [ChunkSpan],
+    key_prefix: [u8],
+    check_prefix: bool,
+    next_idx: std.sync.Atomic<u64>,
+) -> Result<ScanStats, BatchError> {
+    let total: ScanStats = ScanStats {}
+    let nchunks: u64 = chunks.len()
+    let scratch: Vec<u8> = []
+    loop {
+        let idx: u64 = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if idx >= nchunks { break }
+        let c: ChunkSpan = chunks[idx]
+        let pos: u64 = c.start
+        while pos < c.end {
+            let next_res = try scan_one_batch(data, pos, key_prefix, check_prefix, mut total, mut scratch)
+            match next_res {
+                .Ok(np) => { pos = np }
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    .Ok(total)
+}
+
+/// Recursive scoped-fork worker pool borrowing `data`, `chunks`, and `next_idx` with zero copies.
+priv fn fork_scan_workers(
+    rem: u64,
+    data: [u8],
+    chunks: [ChunkSpan],
+    key_prefix: [u8],
+    check_prefix: bool,
+    next_idx: std.sync.Atomic<u64>,
+    mut acc: ScanStats,
+) -> Result<(), BatchError> needs { std.tasks.Tasks } {
+    if rem == 0u64 {
+        let r = scan_worker(data, chunks, key_prefix, check_prefix, next_idx)
+        return match r {
+            .Ok(s) => {
+                merge_scan_stats(mut acc, s)
+                .Ok(())
+            }
+            .Err(e) => .Err(e)
+        }
+    }
+    scope {
+        let t: std.tasks.Task<Result<ScanStats, BatchError>, std.tasks.NoError> = fork {
+            scan_worker(data, chunks, key_prefix, check_prefix, next_idx)
+        }
+        let rest_res = fork_scan_workers(rem - 1u64, data, chunks, key_prefix, check_prefix, next_idx, mut acc)
+        let join_res = std.tasks.Task.join(move t)
+        if rest_res is .Err(e) { return .Err(e) }
+        match join_res {
+            .Ok(.Ok(s)) => {
+                merge_scan_stats(mut acc, s)
+                .Ok(())
+            }
+            .Ok(.Err(e)) => .Err(e)
+            .Err(_) => .Err(BatchError.InvalidRecord)
+        }
+    }
+}
+
+/// Scans a raw Kafka v2 `.log` byte slice (single-threaded or parallel across `threads` workers).
+pub fn scan_log_bytes(
+    data: [u8],
+    key_prefix: [u8],
+    check_prefix: bool,
+    threads: u64,
+) -> ScanStats needs { std.tasks.Tasks } fails { BatchError } {
+    let n: u64 = data.len()
+    if n == 0u64 { return ScanStats {} }
+    let w: u64 = if threads == 0u64 { std.tasks.Tasks.width() } else { threads }
+    if w <= 1u64 || n < 524_288u64 {
+        return scan_range_bytes(data, 0u64, n, key_prefix, check_prefix)?
+    }
+    let target_chunk: u64 = n / (w * 4u64)
+    let chunk_sz: u64 = if target_chunk < 262_144u64 { 262_144u64 } else if target_chunk > 8_388_608u64 { 8_388_608u64 } else { target_chunk }
+    let chunks: Vec<ChunkSpan> = split_batch_chunks(data, chunk_sz)?
+    if chunks.len() <= 1u64 {
+        return scan_range_bytes(data, 0u64, n, key_prefix, check_prefix)?
+    }
+    let workers: u64 = if chunks.len() < w { chunks.len() } else { w }
+    let next_idx: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let acc: ScanStats = ScanStats {}
+    let run_res = fork_scan_workers(workers - 1u64, data, chunks.view_of(), key_prefix, check_prefix, next_idx, mut acc)
+    let _ = std.sync.Atomic.into_inner<u64>(move next_idx)
+    match run_res {
+        .Ok(()) => acc
+        .Err(e) => fail e
+    }
+}
+
+/// Memory-maps a `.log` file via `std.sys.Fs.mmap_ro_fd` (with `read_all_fd` fallback on `SimFs`)
+/// and runs `scan_log_bytes`.
+pub fn scan_log_file(
+    path: str,
+    key_prefix: [u8],
+    check_prefix: bool,
+    threads: u64,
+) -> ScanStats needs { std.sys.Fs, std.tasks.Tasks } fails { SegmentError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { .. } => fail SegmentError.Io
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let mapped = try std.sys.Fs.mmap_ro_fd(fd)
+    match move mapped {
+        .Ok(map) => {
+            defer { let _ = try std.ReadMap.close(move map) }
+            let _ = try std.ReadMap.advise(map, std.MmapAdvice.Sequential)
+            let stats = scan_log_bytes(std.ReadMap.view_of(map), key_prefix, check_prefix, threads) catch {
+                e => fail SegmentError.Batch(e)
+            }
+            stats
+        }
+        .Err(_) => {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = read_all_fd(fd, mut buf)?
+            let stats = scan_log_bytes(buf.view_of(), key_prefix, check_prefix, threads) catch {
+                e => fail SegmentError.Batch(e)
+            }
+            stats
+        }
+    }
+}
+
+// ============================================================================
+// Part 2: Zero-Per-Key-Alloc Flat OffsetMap + Faithful Kafka Log Compaction
+// ============================================================================
+
+priv const SLOT_EMPTY: u32 = 0xffff_ffffu32
+
+/// Compact 32-byte cache-friendly hash slot with inline 16-byte key prefix (`k0`, `k1`).
+/// For every key `<= 16` bytes (including Kafka `acct-%011d` keys and 16B UUIDs), lookup performs
+/// ZERO pointer chases into the 257+ MiB mmap!
+@repr(C)
+@derive(Copy)
+priv struct KeySlot {
+    k0: u64,
+    k1: u64,
+    key_off: u64,
+    key_len: u32,
+    latest_rec_idx: u32,
+}
+
+@inline
+priv fn empty_key_slot() -> KeySlot {
+    KeySlot { k0: 0u64, k1: 0u64, key_off: 0u64, key_len: SLOT_EMPTY, latest_rec_idx: 0u32 }
+}
+
+priv struct KeyOffsetMap {
+    slots: Vec<KeySlot>,
+    mask: u64,
+    len: u64,
+}
+
+priv fn KeyOffsetMap.with_capacity(min_cap: u64) -> KeyOffsetMap {
+    let cap: u64 = 16_384u64
+    while cap < min_cap { cap = cap << 1u64 }
+    KeyOffsetMap {
+        slots: Vec.filled<KeySlot>(cap, empty_key_slot()),
+        mask: cap - 1u64,
+        len: 0u64,
+    }
+}
+
+/// Loads up to 16 bytes of `data[off..off+len]` into `(k0, k1)` zero-padded, plus fast hash.
+@inline(always)
+@overflow(wrap)
+priv fn load_key16_and_hash(data: [u8], off: u64, len: u64) -> (u64, u64, u64) {
+    let k0: u64 = 0u64
+    let k1: u64 = 0u64
+    if len == 16u64 {
+        k0 = std.bytes.load_u64_le(data, off)
+        k1 = std.bytes.load_u64_le(data, off + 8u64)
+        let h: u64 = ((k0 ^ (k1 * 0x9e37_79b9_7f4a_7c15u64)) * 0x517c_c1b7_2722_0a95u64)
+        return (k0, k1, h ^ (h >> 33u64))
+    }
+    if len > 16u64 {
+        k0 = std.bytes.load_u64_le(data, off)
+        k1 = std.bytes.load_u64_le(data, off + 8u64)
+        let h: u64 = std.hash.wyhash(data[off..off + len], 0u64)
+        return (k0, k1, h)
+    }
+    if len >= 8u64 {
+        k0 = std.bytes.load_u64_le(data, off)
+        let rem: u64 = len - 8u64
+        let i: u64 = 0u64
+        while i < rem {
+            k1 |= data[off + 8u64 + i].to_u64() << (i << 3u64)
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < len {
+            k0 |= data[off + i].to_u64() << (i << 3u64)
+            i += 1u64
+        }
+    }
+    let h: u64 = (((k0 ^ len) ^ (k1 * 0x9e37_79b9_7f4a_7c15u64)) * 0x517c_c1b7_2722_0a95u64)
+    (k0, k1, h ^ (h >> 33u64))
+}
+
+@cold
+@overflow(wrap)
+priv fn keys_tail_equal(data: [u8], a_off: u64, b_off: u64, len: u64) -> bool {
+    if a_off == b_off { return true }
+    let n: u64 = data.len()
+    if a_off > n || b_off > n || len > n - a_off || len > n - b_off { return false }
+    if std.bytes.load_u64_le(data, a_off + len - 8u64) != std.bytes.load_u64_le(data, b_off + len - 8u64) { return false }
+    let j: u64 = 16u64
+    while j + 8u64 <= len {
+        if std.bytes.load_u64_le(data, a_off + j) != std.bytes.load_u64_le(data, b_off + j) { return false }
+        j += 8u64
+    }
+    true
+}
+
+@cold
+@overflow(wrap)
+priv fn key_map_grow(mut m: KeyOffsetMap, data: [u8]) {
+    let old_cap: u64 = m.slots.len()
+    let new_cap: u64 = old_cap << 1u64
+    let new_mask: u64 = new_cap - 1u64
+    let new_slots: Vec<KeySlot> = Vec.filled<KeySlot>(new_cap, empty_key_slot())
+    for i in 0u64..old_cap {
+        let s: KeySlot = m.slots[i]
+        if s.key_len == SLOT_EMPTY { continue }
+        let klen_u: u64 = s.key_len.to_u64()
+        let h: u64 = if klen_u == 16u64 {
+            let x: u64 = ((s.k0 ^ (s.k1 * 0x9e37_79b9_7f4a_7c15u64)) * 0x517c_c1b7_2722_0a95u64)
+            x ^ (x >> 33u64)
+        } else if klen_u > 16u64 {
+            std.hash.wyhash(data[s.key_off..s.key_off + klen_u], 0u64)
+        } else {
+            let x: u64 = (((s.k0 ^ klen_u) ^ (s.k1 * 0x9e37_79b9_7f4a_7c15u64)) * 0x517c_c1b7_2722_0a95u64)
+            x ^ (x >> 33u64)
+        }
+        let idx: u64 = h & new_mask
+        while new_slots[idx].key_len != SLOT_EMPTY {
+            idx = (idx + 1u64) & new_mask
+        }
+        new_slots[idx] = s
+    }
+    m.slots = move new_slots
+    m.mask = new_mask
+}
+
+/// Inserts or updates `(key_off, key_len)` with dense `rec_idx`, returning `(replaced_prev, prev_rec_idx)`.
+@inline
+@overflow(wrap)
+priv fn key_map_upsert_idx(
+    mut m: KeyOffsetMap,
+    data: [u8],
+    key_off: u64,
+    key_len: u32,
+    rec_idx: u32,
+) -> (bool, u32) {
+    if (m.len + 1u64) * 10u64 >= m.slots.len() * 7u64 {
+        key_map_grow(mut m, data)
+    }
+    let klen_u: u64 = key_len.to_u64()
+    let (k0, k1, h): (u64, u64, u64) = load_key16_and_hash(data, key_off, klen_u)
+    let mask: u64 = m.mask
+    let idx: u64 = h & mask
+    loop {
+        let s: KeySlot = m.slots[idx]
+        if s.key_len == SLOT_EMPTY {
+            m.slots[idx] = KeySlot { k0, k1, key_off, key_len, latest_rec_idx: rec_idx }
+            m.len += 1u64
+            return (false, 0u32)
+        }
+        if s.key_len == key_len && s.k0 == k0 && s.k1 == k1 {
+            if klen_u <= 16u64 || keys_tail_equal(data, s.key_off, key_off, klen_u) {
+                let prev: u32 = s.latest_rec_idx
+                m.slots[idx].latest_rec_idx = rec_idx
+                return (true, prev)
+            }
+        }
+        idx = (idx + 1u64) & mask
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bitset_set(mut bits: Vec<u64>, idx: u64) {
+    let w: u64 = idx >> 6u64
+    while bits.len() <= w { bits.push(0u64) }
+    bits[w] = bits[w] | (1u64 << (idx & 63u64))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bitset_clear(mut bits: Vec<u64>, idx: u64) {
+    let w: u64 = idx >> 6u64
+    if w < bits.len() {
+        bits[w] = bits[w] & (~(1u64 << (idx & 63u64)))
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bitset_get(bits: [u64], idx: u64) -> bool {
+    let w: u64 = idx >> 6u64
+    w < bits.len() && ((bits[w] >> (idx & 63u64)) & 1u64) != 0u64
+}
+
+/// Faithful 2-pass Kafka LogCleaner compaction over an uncompressed Kafka v2 `.log` byte slice.
+/// Pass 1 verifies every batch CRC-32C, builds an inline-16B-key flat offset map, and marks exact
+/// surviving record indices in a compact L2-resident 1-bit-per-record bitset.
+/// Pass 2 performs ZERO hashing and skips dropped records with a single varint length jump!
+@inline(never)
+@overflow(wrap)
+pub fn compact_log_bytes(
+    data: [u8],
+    drop_tombstones: bool,
+    max_batch_bytes: u64,
+    index_interval: u64,
+) -> (std.bytes.Bytes, Vec<IndexEntry>, CompactStats) fails { BatchError } {
+    let n: u64 = data.len()
+    let stats: CompactStats = CompactStats { in_bytes: n }
+    if n == 0u64 {
+        return (std.bytes.Bytes.new(), [], stats)
+    }
+
+    // Pass 1: Verify CRC-32C of every batch, update inline-16B-key map, maintain survival bitset.
+    let kmap: KeyOffsetMap = KeyOffsetMap.with_capacity(16_384u64)
+    let keep_bits: Vec<u64> = Vec.with_capacity((n / 16_384u64) + 64u64)
+    let rec_idx: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let hdr: BatchHeader = parse_batch_header(data, pos)?
+        if !verify_batch_crc(data, pos, hdr) { fail BatchError.CrcMismatch }
+        if (hdr.attributes & 7i16) != 0i16 { fail BatchError.UnsupportedCompression }
+        stats.in_batches += 1u64
+        let rpos: u64 = pos + BATCH_HEADER_LEN
+        let rend: u64 = pos + hdr.total_len
+        let nrecs: u64 = hdr.records_count.to_u64()
+        let ri: u64 = 0u64
+        while ri < nrecs {
+            let sp: RecordSpan = decode_record_span(data, rpos, rend, hdr.base_offset, hdr.base_ts)?
+            if sp.key_len >= 0i32 {
+                let (replaced, prev_idx) = key_map_upsert_idx(mut kmap, data, sp.key_off, sp.key_len.to_u32(), rec_idx.to_u32())
+                if replaced {
+                    bitset_clear(mut keep_bits, prev_idx.to_u64())
+                }
+                if !(drop_tombstones && sp.val_len < 0i32) {
+                    bitset_set(mut keep_bits, rec_idx)
+                } else {
+                    stats.tombstones_dropped += 1u64
+                }
+            } else {
+                bitset_set(mut keep_bits, rec_idx)
+            }
+            rec_idx += 1u64
+            rpos = sp.next_pos
+            ri += 1u64
+        }
+        pos += hdr.total_len
+    }
+    stats.in_records = rec_idx
+    stats.unique_keys = kmap.len
+
+    // Pass 2: ZERO hashing! Check 1 bit per record; skip dropped records with 1 varint jump!
+    let est_out: u64 = (n / 8u64) + 65_536u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_out)
+    let idx_entries: Vec<IndexEntry> = []
+    let has_seg_base: bool = false
+    let seg_base_offset: i64 = 0i64
+    let bytes_since_idx: u64 = 0u64
+
+    let batch_open: bool = false
+    let cur_batch_start: u64 = 0u64
+    let cur_base_off: i64 = 0i64
+    let cur_base_ts: i64 = 0i64
+    let cur_max_ts: i64 = 0i64
+    let cur_last_delta: i32 = 0i32
+    let cur_rec_count: i32 = 0i32
+    let empty_slice: [u8] = b""
+    let kb_view: [u64] = keep_bits.view_of()
+    let non_null_kept: u64 = 0u64
+
+    rec_idx = 0u64
+    pos = 0u64
+    while pos < n {
+        let hdr: BatchHeader = parse_batch_header(data, pos)?
+        let rpos: u64 = pos + BATCH_HEADER_LEN
+        let rend: u64 = pos + hdr.total_len
+        let nrecs: u64 = hdr.records_count.to_u64()
+        let ri: u64 = 0u64
+        while ri < nrecs {
+            if !bitset_get(kb_view, rec_idx) {
+                // Fast skip: read only record body length varint and jump straight to next record!
+                let rec_len: i32 = read_varint32(data, mut rpos, rend)?
+                rpos += rec_len.to_u64()
+                stats.dropped_records += 1u64
+                rec_idx += 1u64
+                ri += 1u64
+                continue
+            }
+            let sp: RecordSpan = decode_record_span(data, rpos, rend, hdr.base_offset, hdr.base_ts)?
+            if batch_open {
+                let off_diff: i64 = sp.offset - cur_base_off
+                if out.len() - cur_batch_start >= max_batch_bytes || off_diff < 0i64 || off_diff > 2_000_000_000i64 {
+                    finalize_record_batch(
+                        mut out, cur_batch_start, cur_base_off, 0i32, 0i16,
+                        cur_last_delta, cur_base_ts, cur_max_ts, -1i64, -1i16, -1i32, cur_rec_count,
+                    )
+                    let blen: u64 = out.len() - cur_batch_start
+                    if idx_entries.len() == 0u64 || bytes_since_idx >= index_interval {
+                        idx_entries.push(IndexEntry {
+                            rel_offset: (cur_base_off - seg_base_offset).to_u32(),
+                            position: cur_batch_start.to_u32(),
+                        })
+                        bytes_since_idx = 0u64
+                    }
+                    bytes_since_idx += blen
+                    stats.out_batches += 1u64
+                    batch_open = false
+                }
+            }
+            if !batch_open {
+                if !has_seg_base {
+                    has_seg_base = true
+                    seg_base_offset = sp.offset
+                }
+                cur_batch_start = begin_record_batch(mut out)
+                cur_base_off = sp.offset
+                cur_base_ts = sp.timestamp
+                cur_max_ts = sp.timestamp
+                cur_last_delta = 0i32
+                cur_rec_count = 0i32
+                batch_open = true
+            }
+            let off_delta: i32 = (sp.offset - cur_base_off).to_i32()
+            let ts_delta: i64 = sp.timestamp - cur_base_ts
+            if sp.timestamp > cur_max_ts { cur_max_ts = sp.timestamp }
+            cur_last_delta = off_delta
+            cur_rec_count += 1i32
+
+            let has_key: bool = sp.key_len >= 0i32
+            if has_key { non_null_kept += 1u64 }
+            let kslice: [u8] = if sp.key_len > 0i32 { data[sp.key_off..sp.key_off + sp.key_len.to_u64()] } else { empty_slice }
+            let has_val: bool = sp.val_len >= 0i32
+            let vslice: [u8] = if sp.val_len > 0i32 { data[sp.val_off..sp.val_off + sp.val_len.to_u64()] } else { empty_slice }
+            let hslice: [u8] = if sp.headers_len > 0u64 { data[sp.headers_off..sp.headers_off + sp.headers_len] } else { empty_slice }
+
+            append_v2_record_raw(
+                mut out, ts_delta, off_delta, has_key, kslice, has_val, vslice, sp.headers_count, hslice,
+            )
+            stats.out_records += 1u64
+            rec_idx += 1u64
+            rpos = sp.next_pos
+            ri += 1u64
+        }
+        pos += hdr.total_len
+    }
+
+    if batch_open {
+        finalize_record_batch(
+            mut out, cur_batch_start, cur_base_off, 0i32, 0i16,
+            cur_last_delta, cur_base_ts, cur_max_ts, -1i64, -1i16, -1i32, cur_rec_count,
+        )
+        if idx_entries.len() == 0u64 || bytes_since_idx >= index_interval {
+            idx_entries.push(IndexEntry {
+                rel_offset: (cur_base_off - seg_base_offset).to_u32(),
+                position: cur_batch_start.to_u32(),
+            })
+        }
+        stats.out_batches += 1u64
+    }
+
+    if drop_tombstones && stats.unique_keys >= non_null_kept {
+        stats.tombstones_dropped = stats.unique_keys - non_null_kept
+    } else {
+        stats.tombstones_dropped = 0u64
+    }
+
+    stats.out_bytes = out.len()
+    stats.out_base_offset = seg_base_offset
+    (move out, idx_entries, stats)
+}
+
+/// Reads/mmaps `in_path`, compacts it via `compact_log_bytes`, and writes clean
+/// `<out_dir>/<20-digit base_offset>.log` + `.index` files.
+pub fn compact_log_file(
+    in_path: str,
+    out_dir: str,
+    drop_tombstones: bool,
+    max_batch_bytes: u64,
+    index_interval: u64,
+    do_fsync: bool,
+) -> CompactStats needs { std.sys.Fs } fails { SegmentError } {
+    let fd: std.os.Fd = std.sys.Fs.open(in_path, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { .. } => fail SegmentError.Io
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let (out_bytes, idx_entries, stats) = match (try std.sys.Fs.mmap_ro_fd(fd)) {
+        .Ok(map) => {
+            defer { let _ = try std.ReadMap.close(move map) }
+            let _ = try std.ReadMap.advise(map, std.MmapAdvice.Sequential)
+            compact_log_bytes(std.ReadMap.view_of(map), drop_tombstones, max_batch_bytes, index_interval) catch {
+                e => fail SegmentError.Batch(e)
+            }
+        }
+        .Err(_) => {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = read_all_fd(fd, mut buf)?
+            compact_log_bytes(buf.view_of(), drop_tombstones, max_batch_bytes, index_interval) catch {
+                e => fail SegmentError.Batch(e)
+            }
+        }
+    }
+
+    std.sys.Fs.make_dir_all(out_dir) catch { std.sys.IoError { .. } => fail SegmentError.Io }
+    let stem: str = format_offset_20(stats.out_base_offset)
+    let out_log: str = "$out_dir/$stem.log"
+    let out_idx: str = "$out_dir/$stem.index"
+
+    let lfd: std.os.Fd = std.sys.Fs.open(out_log, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        std.sys.IoError { .. } => fail SegmentError.Io
+    }
+    defer std.sys.Fs.close_quiet(move lfd)
+    if out_bytes.len() > 0u64 {
+        write_all_at(lfd, 0u64, out_bytes.view_of())?
+    }
+    if do_fsync {
+        std.sys.Fs.sync(lfd, std.os.SyncMode.Stable) catch { std.sys.IoError { .. } => fail SegmentError.Io }
+    }
+
+    let ifd: std.os.Fd = std.sys.Fs.open(out_idx, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        std.sys.IoError { .. } => fail SegmentError.Io
+    }
+    defer std.sys.Fs.close_quiet(move ifd)
+    rewrite_index_fd(ifd, idx_entries.view_of(), false)?
+    if do_fsync {
+        std.sys.Fs.sync(ifd, std.os.SyncMode.Stable) catch { std.sys.IoError { .. } => fail SegmentError.Io }
+    }
+    stats
+}
+
+/// Formats a 32-byte digest as 64 lowercase hex characters.
+pub fn digest32_to_hex(d: [u8; 32]) -> str {
+    let hex: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 {
+        let b: u8 = d[i]
+        out[i * 2u64] = hex[(b >> 4u8).to_u64()]
+        out[i * 2u64 + 1u64] = hex[(b & 0x0fu8).to_u64()]
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "0000000000000000000000000000000000000000000000000000000000000000" }
+}
+
+/// Computes the exact WIRE_AND_LOG_SPEC.md golden SHA-256 over all records in offset order:
+/// `SHA256(offset_be64 || key_len_be32 || key_bytes || val_len_be32 || val_bytes)`.
+@overflow(wrap)
+pub fn compute_log_sha256_bytes(data: [u8]) -> str fails { BatchError } {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let hdr_buf: [u8; 12] = [0u8; 12]
+    let vlen_buf: [u8; 4] = [0u8; 4]
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let scratch: Vec<u8> = []
+    while pos < n {
+        let hdr: BatchHeader = parse_batch_header(data, pos)?
+        if !verify_batch_crc(data, pos, hdr) { fail BatchError.CrcMismatch }
+        let comp: i16 = hdr.attributes & 7i16
+        let rec_start: u64 = pos + BATCH_HEADER_LEN
+        let rec_end: u64 = pos + hdr.total_len
+        if comp != 0i16 {
+            scratch.clear()
+            if comp == 1i16 {
+                let _ = try { std.compress.gzip.decompress_into(data[rec_start..rec_end], MAX_BATCH_BYTES, mut scratch)? } catch { _ => fail BatchError.InvalidRecord }
+            } else if comp == 4i16 {
+                let _ = try { std.compress.zstd.decompress_into(data[rec_start..rec_end], MAX_BATCH_BYTES, mut scratch)? } catch { _ => fail BatchError.InvalidRecord }
+            } else {
+                fail BatchError.UnsupportedCompression
+            }
+            let rpos: u64 = 0u64
+            let rend: u64 = scratch.len()
+            let sd: [u8] = scratch.view_of()
+            for _ in 0u64..hdr.records_count.to_u64() {
+                let sp: RecordSpan = decode_record_span(sd, rpos, rend, hdr.base_offset, hdr.base_ts)?
+                put_i64_be(mut hdr_buf, 0u64, sp.offset)
+                put_i32_be(mut hdr_buf, 8u64, sp.key_len)
+                h.update(hdr_buf)
+                if sp.key_len > 0i32 { h.update(sd[sp.key_off..sp.key_off + sp.key_len.to_u64()]) }
+                put_i32_be(mut vlen_buf, 0u64, sp.val_len)
+                h.update(vlen_buf)
+                if sp.val_len > 0i32 { h.update(sd[sp.val_off..sp.val_off + sp.val_len.to_u64()]) }
+                rpos = sp.next_pos
+            }
+        } else {
+            let rpos: u64 = rec_start
+            for _ in 0u64..hdr.records_count.to_u64() {
+                let sp: RecordSpan = decode_record_span(data, rpos, rec_end, hdr.base_offset, hdr.base_ts)?
+                put_i64_be(mut hdr_buf, 0u64, sp.offset)
+                put_i32_be(mut hdr_buf, 8u64, sp.key_len)
+                h.update(hdr_buf)
+                if sp.key_len > 0i32 { h.update(data[sp.key_off..sp.key_off + sp.key_len.to_u64()]) }
+                put_i32_be(mut vlen_buf, 0u64, sp.val_len)
+                h.update(vlen_buf)
+                if sp.val_len > 0i32 { h.update(data[sp.val_off..sp.val_off + sp.val_len.to_u64()]) }
+                rpos = sp.next_pos
+            }
+        }
+        pos += hdr.total_len
+    }
+    let dig: [u8; 32] = h.finish()
+    digest32_to_hex(dig)
+}
+

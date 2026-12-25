@@ -1,0 +1,72 @@
+http:
+  enabled: false
+
+logger:
+  level: ERROR
+
+metrics:
+  none: {}
+
+cache_resources:
+  - label: dedup_window
+    lru:
+      cap: 65536
+
+input:
+  file:
+    paths:
+      - "${INPUT_PATH}"
+    scanner:
+      lines: {}
+
+buffer:
+  memory:
+    limit: 67108864
+    batch_policy:
+      enabled: true
+      count: 4096
+
+pipeline:
+  threads: ${PIPELINE_THREADS:4}
+  processors:
+    - mapping: |
+        let op = this.op.string()
+        let amt = this.after.amount_cents.number().catch(-1)
+        root = if $op == "r" || $op == "d" || this.after == null || $amt < 1000 {
+          deleted()
+        } else {
+          this
+        }
+        meta dedup_key = this.source.table.string() + ":" + this.after.id.string()
+
+    - dedupe:
+        cache: dedup_window
+        key: '${! meta("dedup_key") }'
+
+    - mapping: |
+        let amt = this.after.amount_cents.number()
+        let ssn = this.after.ssn.string()
+        let ssn_last4 = if $ssn.length() >= 4 { $ssn.slice($ssn.length() - 4) } else { $ssn }
+        root.amount_cents = $amt
+        root.currency = this.after.currency.string()
+        root.customer_id = this.after.customer_id.string()
+        root.email_sha256 = this.after.email.string().hash("sha256").encode("hex")
+        root.event_op = this.op.string()
+        root.event_ts_ms = this.ts_ms.number()
+        root.record_id = this.after.id.number()
+        root.region = this.after.region.string()
+        root.src_lsn = this.source.lsn.number()
+        root.src_table = this.source.table.string()
+        root.ssn_redacted = "***-**-" + $ssn_last4
+        root.tier = if $amt >= 100000 {
+          "platinum"
+        } else if $amt >= 25000 {
+          "gold"
+        } else {
+          "standard"
+        }
+
+output:
+  file:
+    path: "${OUTPUT_PATH}"
+    codec: lines

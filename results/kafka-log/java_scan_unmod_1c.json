@@ -1,0 +1,22 @@
+{
+  "engine": "apache-kafka-4.4.0-filerecords",
+  "java_version": "21.0.13.0.3",
+  "log_file": "/home/antigravity/blood-bench/baselines/kafka/data-full/bench-compact-0/00000000000000000000.log",
+  "file_bytes": 269553125,
+  "key_prefix": "acct-",
+  "warmup_iters": 2,
+  "bench_iters": 5,
+  "batches": 15625,
+  "records": 1000000,
+  "matched_records": 249909,
+  "matched_value_bytes": 60772864,
+  "all_records_sha256": "4a7c3be258e0632b3680dafca7414b422b1b7334df3b3277c7c8ee97cd793b39",
+  "matched_sha256": "a68c2126d6d4f03afd9f87f7a1584935510e16a60ed03f275cd8f29bc2daa7bf",
+  "median_ms": 1675.498,
+  "min_ms": 1661.488,
+  "max_ms": 2388.129,
+  "mb_per_sec": 153.43,
+  "records_per_sec": 596837.62,
+  "vm_rss_mib": 364.54,
+  "vm_hwm_mib": 364.54
+}

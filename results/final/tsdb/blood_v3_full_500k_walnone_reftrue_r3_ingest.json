@@ -1,0 +1,35 @@
+{
+  "engine": "tsdb-blood",
+  "blood_version": "0.0.22",
+  "head_mode": "unified-64-stripe",
+  "workers": 4,
+  "cache_refs": true,
+  "wal_sync": "none",
+  "wal_compression": "none",
+  "num_series": 500000,
+  "num_scrapes": 20,
+  "batch_size": 10000,
+  "total_samples": 10000000,
+  "elapsed_ms": 1664.149966,
+  "samples_per_sec": 6009073.824059435,
+  "num_commits": 4000,
+  "commit_p50_us": 630.014,
+  "commit_p95_us": 3473.366,
+  "commit_p99_us": 6412.66,
+  "commit_p999_us": 45349.617,
+  "commit_max_us": 376816.799,
+  "head_num_series": 500000,
+  "wal_bytes": 204324741,
+  "steady_mem": {
+    "vm_rss_kib": 722668,
+    "vm_hwm_kib": 722668,
+    "vm_rss_mib": 705.73046875,
+    "vm_hwm_mib": 705.73046875
+  },
+  "tsdb_only_mem": {
+    "vm_rss_kib": 348364,
+    "vm_hwm_kib": 722216,
+    "vm_rss_mib": 340.19921875,
+    "vm_hwm_mib": 705.2890625
+  }
+}

@@ -1,0 +1,56 @@
+[
+  {
+    "label": "rc_cold_spawn_r1",
+    "elapsed_ms": 706.905,
+    "peak_rss_kib": 219512,
+    "peak_rss_mib": 214.37
+  },
+  {
+    "label": "rc_cold_spawn_r2",
+    "elapsed_ms": 682.39,
+    "peak_rss_kib": 217656,
+    "peak_rss_mib": 212.55
+  },
+  {
+    "label": "rc_cold_spawn_r3",
+    "elapsed_ms": 611.724,
+    "peak_rss_kib": 214836,
+    "peak_rss_mib": 209.8
+  },
+  {
+    "label": "cdc_blood_rel_cold_spawn_r1",
+    "elapsed_ms": 4.86,
+    "peak_rss_kib": 8832,
+    "peak_rss_mib": 8.62
+  },
+  {
+    "label": "cdc_blood_rel_cold_spawn_r2",
+    "elapsed_ms": 4.517,
+    "peak_rss_kib": 8832,
+    "peak_rss_mib": 8.62
+  },
+  {
+    "label": "cdc_blood_rel_cold_spawn_r3",
+    "elapsed_ms": 4.346,
+    "peak_rss_kib": 8832,
+    "peak_rss_mib": 8.62
+  },
+  {
+    "label": "cdc_blood_thin_cold_spawn_r1",
+    "elapsed_ms": 4.399,
+    "peak_rss_kib": 8832,
+    "peak_rss_mib": 8.62
+  },
+  {
+    "label": "cdc_blood_thin_cold_spawn_r2",
+    "elapsed_ms": 4.424,
+    "peak_rss_kib": 8832,
+    "peak_rss_mib": 8.62
+  },
+  {
+    "label": "cdc_blood_thin_cold_spawn_r3",
+    "elapsed_ms": 4.275,
+    "peak_rss_kib": 8832,
+    "peak_rss_mib": 8.62
+  }
+]

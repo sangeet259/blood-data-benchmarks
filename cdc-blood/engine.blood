@@ -1,0 +1,771 @@
+namespace cdc_blood
+
+pub struct RunConfig {
+    pub input_path: str
+    pub output_path: str
+    pub threads: u64
+    pub checkpoint_path: Option<str>
+    pub chunk_bytes: u64
+}
+
+@derive(Eq, Show)
+pub struct RunStats {
+    pub input_bytes: u64
+    pub output_bytes: u64
+    pub lines_read: u64
+    pub events_emitted: u64
+    pub dropped_filter: u64
+    pub dropped_dedup: u64
+    pub elapsed_ns: u64
+    pub checkpoints_committed: u64
+    pub resumed_from_offset: u64
+}
+
+pub struct RunError {
+    pub msg: str
+}
+
+@derive(Copy)
+priv struct PendingRec {
+    key_off: u32
+    key_len: u32
+    key_hash: u64
+    out_off: u32
+    out_len: u32
+}
+
+priv struct WorkerBuf {
+    sc: ScanScratch
+    keys_buf: std.bytes.Bytes
+    out_buf: std.bytes.Bytes
+    records: Vec<PendingRec>
+    lines_read: u64
+    dropped_filter: u64
+    err: Option<ScanError>
+}
+
+priv fn make_worker_buf(num_slots: u64, est_out: u64) -> WorkerBuf {
+    WorkerBuf {
+        sc: ScanScratch.new(num_slots),
+        keys_buf: std.bytes.Bytes.with_capacity(65_536u64),
+        out_buf: std.bytes.Bytes.with_capacity(est_out),
+        records: Vec.with_capacity(2048u64),
+        lines_read: 0u64,
+        dropped_filter: 0u64,
+        err: .None,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn rfind_nl(data: [u8]) -> Option<u64> {
+    let i = data.len()
+    while i > 0u64 {
+        i -= 1u64
+        if data[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@inline
+@overflow(wrap)
+priv fn find_nl(data: [u8], from: u64, to: u64) -> u64 {
+    std.bytes.find_byte(data, from, to, '\n')
+}
+
+@inline
+@overflow(wrap)
+priv fn strip_cr(data: [u8], start: u64, end: u64) -> u64 {
+    if end > start && data[end - 1u64] == '\r' {
+        end - 1u64
+    } else {
+        end
+    }
+}
+
+/// Processes a line-aligned slice of NDJSON bytes on a single worker thread (zero shared state).
+@inline(never)
+@overflow(wrap)
+priv fn exec_worker_slice(
+    chunk: [u8],
+    range_start: u64,
+    range_end: u64,
+    plan: PipelinePlan,
+    mut wb: WorkerBuf,
+) {
+    wb.keys_buf.clear()
+    wb.out_buf.clear()
+    wb.records.clear()
+    wb.lines_read = 0u64
+    wb.dropped_filter = 0u64
+    wb.err = .None
+
+    let dedupe_on = plan.dedupe.enabled
+    let pos = range_start
+    while pos < range_end {
+        let nl = find_nl(chunk, pos, range_end)
+        let line_end = strip_cr(chunk, pos, nl)
+        let line = chunk[pos..line_end]
+        pos = if nl < range_end { nl + 1u64 } else { range_end }
+        if line.len() == 0u64 {
+            continue
+        }
+
+        let has_obj = try {
+            scan_line(line, plan, mut wb.sc)?
+        } catch {
+            ScanError { msg, offset } => {
+                wb.err = .Some(ScanError { msg, offset })
+                return
+            }
+        }
+        if !has_obj {
+            continue
+        }
+        wb.lines_read += 1u64
+
+        let pass = try {
+            eval_filters(line, plan, mut wb.sc)?
+        } catch {
+            ScanError { msg, offset } => {
+                wb.err = .Some(ScanError { msg, offset })
+                return
+            }
+        }
+        if !pass {
+            wb.dropped_filter += 1u64
+            continue
+        }
+
+        let key_off: u32 = 0u32
+        let key_len: u32 = 0u32
+        let key_hash: u64 = 0u64
+        if dedupe_on {
+            key_off = wb.keys_buf.len().to_u32()
+            try {
+                append_dedup_key(line, plan, mut wb.sc, mut wb.keys_buf)?
+            } catch {
+                ScanError { msg, offset } => {
+                    wb.err = .Some(ScanError { msg, offset })
+                    return
+                }
+            }
+            let new_klen = wb.keys_buf.len()
+            key_len = (new_klen - key_off.to_u64()).to_u32()
+            let kv = wb.keys_buf.view_of()[key_off.to_u64()..new_klen]
+            key_hash = std.hash.wyhash(kv, 0x9e3779b97f4a7c15u64)
+        }
+
+        let out_off = wb.out_buf.len().to_u32()
+        try {
+            format_output_line(line, plan, mut wb.sc, mut wb.out_buf)?
+        } catch {
+            ScanError { msg, offset } => {
+                wb.err = .Some(ScanError { msg, offset })
+                return
+            }
+        }
+        let out_len = (wb.out_buf.len() - out_off.to_u64()).to_u32()
+        wb.records.push(PendingRec {
+            key_off,
+            key_len,
+            key_hash,
+            out_off,
+            out_len,
+        })
+    }
+}
+
+priv fn run_one_worker(
+    chunk: [u8],
+    s: u64,
+    e: u64,
+    plan: PipelinePlan,
+    workers: [std.sync.Mutex<WorkerBuf>],
+    idx: u64,
+) {
+    std.sync.Mutex.with(workers[idx], { mut wb =>
+        exec_worker_slice(chunk, s, e, plan, mut wb)
+    })
+}
+
+priv fn run_workers_rec(
+    chunk: [u8],
+    plan: PipelinePlan,
+    starts: [u64],
+    ends: [u64],
+    idx: u64,
+    workers: [std.sync.Mutex<WorkerBuf>],
+) needs { std.tasks.Tasks } {
+    let s = starts[idx]
+    let e = ends[idx]
+    if idx + 1u64 >= starts.len() {
+        run_one_worker(chunk, s, e, plan, workers, idx)
+        return
+    }
+    scope {
+        let t = fork { run_one_worker(chunk, s, e, plan, workers, idx) }
+        run_workers_rec(chunk, plan, starts, ends, idx + 1u64, workers)
+        let _ = std.tasks.Task.join(move t)
+    }
+}
+
+/// Partitions `chunk` into up to `threads` non-empty contiguous line-aligned slices.
+@overflow(wrap)
+priv fn partition_chunk(chunk: [u8], threads: u64, mut starts: Vec<u64>, mut ends: Vec<u64>) {
+    starts.clear()
+    ends.clear()
+    let n = chunk.len()
+    if n == 0u64 {
+        return
+    }
+    let parts = if threads < 1u64 { 1u64 } else { threads }
+    let cur: u64 = 0u64
+    let i: u64 = 0u64
+    while i < parts && cur < n {
+        if i + 1u64 >= parts {
+            starts.push(cur)
+            ends.push(n)
+            break
+        }
+        let target = ((i + 1u64) * n) / parts
+        let cut = if target <= cur {
+            find_nl(chunk, cur, n)
+        } else {
+            find_nl(chunk, target, n)
+        }
+        let slice_end = if cut < n { cut + 1u64 } else { n }
+        starts.push(cur)
+        ends.push(slice_end)
+        cur = slice_end
+        i += 1u64
+    }
+}
+
+priv fn write_out_bytes(
+    use_stdout: bool,
+    out_fd: Option<std.os.Fd>,
+    data: [u8],
+    mut stats: RunStats,
+) needs { std.sys.Fs, std.sys.Stdio } fails { RunError } {
+    if data.len() == 0u64 {
+        return
+    }
+    if use_stdout {
+        try {
+            std.sys.Stdio.write_out(data)?
+        } catch {
+            std.sys.IoError { .. } => fail RunError { msg: "failed writing to stdout" }
+        }
+    } else if out_fd is .Some(fd) {
+        try {
+            std.sys.Fs.write_all(fd, data)?
+        } catch {
+            std.sys.IoError { .. } => fail RunError { msg: "failed writing to output file" }
+        }
+    }
+    stats.output_bytes += data.len()
+}
+
+/// Single-threaded fast path: deduplicates BEFORE SHA-256 and output formatting.
+@inline(never)
+@overflow(wrap)
+priv fn process_chunk_1t(
+    chunk: [u8],
+    plan: PipelinePlan,
+    mut sc: ScanScratch,
+    mut key_buf: std.bytes.Bytes,
+    mut lru: DedupLru,
+    mut out_buf: std.bytes.Bytes,
+    mut stats: RunStats,
+) fails { RunError } {
+    out_buf.clear()
+    let n = chunk.len()
+    let dedupe_on = plan.dedupe.enabled
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = find_nl(chunk, pos, n)
+        let line_end = strip_cr(chunk, pos, nl)
+        let line = chunk[pos..line_end]
+        pos = if nl < n { nl + 1u64 } else { n }
+        if line.len() == 0u64 {
+            continue
+        }
+        let has_obj = try {
+            scan_line(line, plan, mut sc)?
+        } catch {
+            ScanError { msg, offset } => fail RunError { msg: "JSON scan error at offset $offset: $msg" }
+        }
+        if !has_obj {
+            continue
+        }
+        stats.lines_read += 1u64
+
+        let pass = try {
+            eval_filters(line, plan, mut sc)?
+        } catch {
+            ScanError { msg, offset } => fail RunError { msg: "filter eval error at offset $offset: $msg" }
+        }
+        if !pass {
+            stats.dropped_filter += 1u64
+            continue
+        }
+
+        if dedupe_on {
+            key_buf.clear()
+            try {
+                append_dedup_key(line, plan, mut sc, mut key_buf)?
+            } catch {
+                ScanError { msg, offset } => fail RunError { msg: "dedup key error at offset $offset: $msg" }
+            }
+            let kv = key_buf.view_of()
+            let kh = std.hash.wyhash(kv, 0x9e3779b97f4a7c15u64)
+            if lru.check_and_insert(kv, kh) {
+                stats.dropped_dedup += 1u64
+                continue
+            }
+        }
+
+        try {
+            format_output_line(line, plan, mut sc, mut out_buf)?
+        } catch {
+            ScanError { msg, offset } => fail RunError { msg: "output format error at offset $offset: $msg" }
+        }
+        stats.events_emitted += 1u64
+    }
+}
+
+/// Multi-threaded chunk execution:
+/// 1. Parallel lock-free parse + validate + filter + SHA-256 + format across `threads` workers.
+/// 2. Exact input-ordered LRU dedup + coalesced gather on main thread (100% identical to 1t!).
+priv fn process_chunk_mt(
+    chunk: [u8],
+    plan: PipelinePlan,
+    threads: u64,
+    workers: [std.sync.Mutex<WorkerBuf>],
+    mut lru: DedupLru,
+    mut flush_buf: std.bytes.Bytes,
+    mut starts: Vec<u64>,
+    mut ends: Vec<u64>,
+    mut stats: RunStats,
+) needs { std.tasks.Tasks } fails { RunError } {
+    flush_buf.clear()
+    partition_chunk(chunk, threads, mut starts, mut ends)
+    let nparts = starts.len()
+    if nparts == 0u64 {
+        return
+    }
+    run_workers_rec(chunk, plan, starts.view_of(), ends.view_of(), 0u64, workers)
+
+    let dedupe_on = plan.dedupe.enabled
+    let wi: u64 = 0u64
+    while wi < nparts {
+        let opt_err: Option<ScanError> = std.sync.Mutex.with(workers[wi], { mut wb =>
+            if wb.err is .Some(e) {
+                return .Some(ScanError { msg: e.msg.clone(), offset: e.offset })
+            }
+            stats.lines_read += wb.lines_read
+            stats.dropped_filter += wb.dropped_filter
+
+            let out_v = wb.out_buf.view_of()
+            if !dedupe_on {
+                flush_buf.push_bytes(out_v)
+                stats.events_emitted += wb.records.len()
+            } else {
+                let keys_v = wb.keys_buf.view_of()
+                let recs = wb.records.view_of()
+                let nrec = recs.len()
+                let run_start: u64 = 0u64
+                let run_end: u64 = 0u64
+                let has_run: bool = false
+                let ri: u64 = 0u64
+                while ri < nrec {
+                    let rec = recs[ri]
+                    let ko = rec.key_off.to_u64()
+                    let kl = rec.key_len.to_u64()
+                    let is_dup = lru.check_and_insert(keys_v[ko..ko + kl], rec.key_hash)
+                    if is_dup {
+                        stats.dropped_dedup += 1u64
+                        if has_run {
+                            flush_buf.push_bytes(out_v[run_start..run_end])
+                            has_run = false
+                        }
+                    } else {
+                        stats.events_emitted += 1u64
+                        let oo = rec.out_off.to_u64()
+                        let oe = oo + rec.out_len.to_u64()
+                        if has_run && oo == run_end {
+                            run_end = oe
+                        } else {
+                            if has_run {
+                                flush_buf.push_bytes(out_v[run_start..run_end])
+                            }
+                            run_start = oo
+                            run_end = oe
+                            has_run = true
+                        }
+                    }
+                    ri += 1u64
+                }
+                if has_run {
+                    flush_buf.push_bytes(out_v[run_start..run_end])
+                }
+            }
+            .None
+        })
+        if opt_err is .Some(e) {
+            fail RunError { msg: "JSON scan error at offset ${e.offset}: ${e.msg}" }
+        }
+        wi += 1u64
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { RunError } {
+    let opt_parent: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if opt_parent is .Some(parent) {
+        if !parent.is_empty() && parent != "." && parent != "/" {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { .. } => fail RunError { msg: "failed creating parent directory for '$path'" }
+            }
+        }
+    }
+}
+
+/// Single-threaded entrypoint requiring no `Tasks` pool (zero background OS threads & tiny cold-start RSS).
+pub fn run_pipeline_1t(
+    cfg: RunConfig,
+    plan: PipelinePlan,
+) -> RunStats needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { RunError } {
+    provide { std.tasks.Tasks.Deterministic } {
+        run_pipeline(
+            RunConfig {
+                input_path: cfg.input_path.clone(),
+                output_path: cfg.output_path.clone(),
+                threads: 1u64,
+                checkpoint_path: cfg.checkpoint_path.clone(),
+                chunk_bytes: cfg.chunk_bytes,
+            },
+            plan,
+        )?
+    }
+}
+
+/// Runs the compiled streaming CDC pipeline over a file or stdin, writing NDJSON to a file or stdout,
+/// with optional crash-safe atomic offset checkpointing (`cfg.checkpoint_path`).
+pub fn run_pipeline(
+    cfg: RunConfig,
+    plan: PipelinePlan,
+) -> RunStats needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { RunError } {
+    let t0 = std.sys.Clock.now()
+    let threads = if cfg.threads < 1u64 { 1u64 } else { cfg.threads }
+    let chunk_size = if cfg.chunk_bytes > 0u64 {
+        cfg.chunk_bytes
+    } else {
+        2_097_152u64
+    }
+
+    let use_stdin = cfg.input_path == "-"
+    let use_stdout = cfg.output_path == "-"
+
+    let ckpt_file: Option<str> = .None
+    let ckpt_state = CheckpointState.initial(plan.config_hash)
+    if cfg.checkpoint_path is .Some(cp_spec) {
+        let resolved = try {
+            resolve_checkpoint_path(cp_spec)?
+        } catch {
+            std.sys.IoError { .. } => fail RunError { msg: "failed preparing checkpoint path '$cp_spec'" }
+        }
+        let existing = try {
+            load_checkpoint(resolved)?
+        } catch {
+            std.sys.IoError { .. } => fail RunError { msg: "failed reading checkpoint '$resolved'" }
+            CheckpointError { msg } => fail RunError { msg: "corrupt checkpoint '$resolved': $msg" }
+        }
+        if existing is .Some(prev) {
+            if prev.config_hash != plan.config_hash {
+                fail RunError { msg: "checkpoint config_hash mismatch (pipeline config changed)" }
+            }
+            ckpt_state = prev
+        }
+        ckpt_file = .Some(resolved)
+    }
+
+    let stats = RunStats {
+        input_bytes: 0u64,
+        output_bytes: 0u64,
+        lines_read: ckpt_state.lines_read,
+        events_emitted: ckpt_state.events_emitted,
+        dropped_filter: ckpt_state.dropped_filter,
+        dropped_dedup: ckpt_state.dropped_dedup,
+        elapsed_ns: 0u64,
+        checkpoints_committed: 0u64,
+        resumed_from_offset: ckpt_state.byte_offset,
+    }
+
+    // Open input early so we can size initial buffers tightly to file size (tiny cold-start RSS!)
+    let in_fd_opt: Option<std.os.Fd> = if !use_stdin {
+        let fd = try {
+            std.sys.Fs.open(cfg.input_path, std.sys.OpenHow.Read)?
+        } catch {
+            std.sys.IoError { .. } => fail RunError { msg: "failed opening input file '${cfg.input_path}'" }
+        }
+        .Some(fd)
+    } else {
+        .None
+    }
+    defer {
+        match (move in_fd_opt) {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd)
+            .None => {}
+        }
+    }
+
+    let init_read_cap = chunk_size + 65_536u64
+    let init_out_cap = chunk_size / 2u64 + 65_536u64
+    if in_fd_opt is .Some(in_fd) {
+        let fsz = try { std.sys.Fs.size(in_fd)? } catch { std.sys.IoError { .. } => chunk_size }
+        let rem_sz = if fsz > ckpt_state.byte_offset { fsz - ckpt_state.byte_offset } else { 4096u64 }
+        if rem_sz < chunk_size {
+            init_read_cap = rem_sz + 4096u64
+            init_out_cap = rem_sz + 4096u64
+        }
+    }
+
+    let lru_cap = if plan.dedupe.enabled { plan.dedupe.window_cap } else { 0u64 }
+    let lru = DedupLru.new(lru_cap)
+
+    // Scratch for 1t mode
+    let sc1 = ScanScratch.new(plan.num_slots)
+    let key_buf1 = std.bytes.Bytes.with_capacity(128u64)
+
+    // Reusable worker pool for mt mode (only created if needed)
+    let workers = std.Vec.new_linear<std.sync.Mutex<WorkerBuf>>()
+    defer std.Vec.drain_with(move workers, { move m =>
+        let _ = std.sync.Mutex.into_inner(move m)
+    })
+    if threads > 1u64 && init_read_cap >= 32_768u64 {
+        let per_w_out = (chunk_size / threads) + 65_536u64
+        for _ in 0..threads {
+            std.Vec.push_linear(mut workers, std.sync.Mutex.new(make_worker_buf(plan.num_slots, per_w_out)))
+        }
+    }
+    let starts: Vec<u64> = Vec.with_capacity(threads)
+    let ends: Vec<u64> = Vec.with_capacity(threads)
+
+    let out_buf = std.bytes.Bytes.with_capacity(init_out_cap)
+    let read_buf = std.bytes.Bytes.with_capacity(init_read_cap)
+
+    let out_fd: Option<std.os.Fd> = if !use_stdout {
+        ensure_parent_dir(cfg.output_path)?
+        let how = if ckpt_state.byte_offset > 0u64 {
+            std.sys.OpenHow.Append
+        } else {
+            std.sys.OpenHow.Truncate
+        }
+        let fd = try {
+            std.sys.Fs.open(cfg.output_path, how)?
+        } catch {
+            std.sys.IoError { .. } => fail RunError { msg: "failed opening output file '${cfg.output_path}'" }
+        }
+        .Some(fd)
+    } else {
+        .None
+    }
+    defer {
+        match (move out_fd) {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd)
+            .None => {}
+        }
+    }
+
+    if in_fd_opt is .Some(in_fd) {
+        let file_off = ckpt_state.byte_offset
+        loop {
+            read_buf.clear()
+            let eof: bool = false
+            // Read at least one chunk (or until we have a newline or hit EOF)
+            loop {
+                let got = try {
+                    std.sys.Fs.read_at(in_fd, file_off + read_buf.len(), chunk_size, mut read_buf)?
+                } catch {
+                    std.sys.IoError { .. } => fail RunError { msg: "failed reading input file '${cfg.input_path}'" }
+                }
+                if got == 0u64 {
+                    eof = true
+                    break
+                }
+                if read_buf.len() >= chunk_size {
+                    if rfind_nl(read_buf.view_of()) is .Some(_) {
+                        break
+                    }
+                }
+            }
+
+            if read_buf.len() == 0u64 {
+                break
+            }
+
+            let usable: u64 = if eof {
+                read_buf.len()
+            } else if rfind_nl(read_buf.view_of()) is .Some(nl_pos) {
+                nl_pos + 1u64
+            } else {
+                read_buf.len()
+            }
+
+            let chunk_slice = read_buf.view_of()[0u64..usable]
+            if threads <= 1u64 || usable < 32_768u64 {
+                process_chunk_1t(chunk_slice, plan, mut sc1, mut key_buf1, mut lru, mut out_buf, mut stats)?
+            } else {
+                process_chunk_mt(
+                    chunk_slice,
+                    plan,
+                    threads,
+                    workers.view_of(),
+                    mut lru,
+                    mut out_buf,
+                    mut starts,
+                    mut ends,
+                    mut stats,
+                )?
+            }
+
+            write_out_bytes(use_stdout, out_fd, out_buf.view_of(), mut stats)?
+            file_off += usable
+            stats.input_bytes += usable
+
+            if ckpt_file is .Some(cp_path) {
+                ckpt_state.generation += 1u64
+                ckpt_state.byte_offset = file_off
+                ckpt_state.lines_read = stats.lines_read
+                ckpt_state.events_emitted = stats.events_emitted
+                ckpt_state.dropped_filter = stats.dropped_filter
+                ckpt_state.dropped_dedup = stats.dropped_dedup
+                try {
+                    commit_checkpoint(cp_path, ckpt_state)?
+                } catch {
+                    std.sys.IoError { .. } => fail RunError { msg: "failed committing checkpoint '$cp_path'" }
+                }
+                stats.checkpoints_committed += 1u64
+            }
+
+            if eof {
+                break
+            }
+        }
+    } else {
+        // Streaming stdin mode (`--input -`) with amortized front-compaction cursor
+        let stream_off: u64 = 0u64
+        let read_off: u64 = 0u64
+        loop {
+            let eof: bool = false
+            while read_buf.len() - read_off < chunk_size {
+                let got = try {
+                    std.sys.Stdio.read_in(mut read_buf)?
+                } catch {
+                    std.sys.IoError { .. } => fail RunError { msg: "failed reading stdin" }
+                }
+                if got == 0u64 {
+                    eof = true
+                    break
+                }
+            }
+            if read_off >= read_buf.len() {
+                break
+            }
+            let avail_view = read_buf.view_of()[read_off..read_buf.len()]
+            let usable: u64 = if eof {
+                avail_view.len()
+            } else if rfind_nl(avail_view) is .Some(nl_pos) {
+                nl_pos + 1u64
+            } else {
+                // Line longer than chunk_size: keep reading until newline or EOF
+                loop {
+                    let got = try {
+                        std.sys.Stdio.read_in(mut read_buf)?
+                    } catch {
+                        std.sys.IoError { .. } => fail RunError { msg: "failed reading stdin" }
+                    }
+                    if got == 0u64 {
+                        eof = true
+                        break
+                    }
+                    if rfind_nl(read_buf.view_of()[read_off..read_buf.len()]) is .Some(_) {
+                        break
+                    }
+                }
+                let full_avail = read_buf.view_of()[read_off..read_buf.len()]
+                if eof {
+                    full_avail.len()
+                } else if rfind_nl(full_avail) is .Some(nl_pos) {
+                    nl_pos + 1u64
+                } else {
+                    full_avail.len()
+                }
+            }
+
+            let chunk_slice = read_buf.view_of()[read_off..read_off + usable]
+            if threads <= 1u64 || usable < 32_768u64 {
+                process_chunk_1t(chunk_slice, plan, mut sc1, mut key_buf1, mut lru, mut out_buf, mut stats)?
+            } else {
+                process_chunk_mt(
+                    chunk_slice,
+                    plan,
+                    threads,
+                    workers.view_of(),
+                    mut lru,
+                    mut out_buf,
+                    mut starts,
+                    mut ends,
+                    mut stats,
+                )?
+            }
+
+            write_out_bytes(use_stdout, out_fd, out_buf.view_of(), mut stats)?
+            stream_off += usable
+            stats.input_bytes += usable
+            read_off += usable
+
+            let rem = read_buf.len() - read_off
+            if rem == 0u64 {
+                read_buf.clear()
+                read_off = 0u64
+            } else if read_off >= rem && read_off >= 4096u64 {
+                read_buf.copy_within(0u64, read_off, rem)
+                read_buf.truncate(rem)
+                read_off = 0u64
+            }
+
+            if ckpt_file is .Some(cp_path) {
+                ckpt_state.generation += 1u64
+                ckpt_state.byte_offset = stream_off
+                ckpt_state.lines_read = stats.lines_read
+                ckpt_state.events_emitted = stats.events_emitted
+                ckpt_state.dropped_filter = stats.dropped_filter
+                ckpt_state.dropped_dedup = stats.dropped_dedup
+                try {
+                    commit_checkpoint(cp_path, ckpt_state)?
+                } catch {
+                    std.sys.IoError { .. } => fail RunError { msg: "failed committing checkpoint '$cp_path'" }
+                }
+                stats.checkpoints_committed += 1u64
+            }
+
+            if eof && read_off >= read_buf.len() {
+                break
+            }
+        }
+    }
+
+    let t1 = std.sys.Clock.now()
+    stats.elapsed_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    stats
+}

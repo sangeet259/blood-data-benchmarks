@@ -1,0 +1,168 @@
+namespace tsdb
+
+// Prometheus TSDB engine CLI & micro-benchmark entry point.
+// Subcommands (matching `baselines/prometheus-tsdb/DATASET_SPEC.md`):
+//   ingest         --data <PTSDB001> --db <dir> [--workers N] [--wal-sync none|fdatasync|fsync] [--wal-compress none|snappy] [--cache-refs true|false] [--out-json <path|->]
+//   replay         --db <dir> [--wal-compress none|snappy] [--est-series N] [--out-json <path|->]
+//   query          --db <dir> --data <PTSDB001> [--iters N] [--wal-compress none|snappy] [--out-json <path|->] [--golden <path>]
+//   export-gorilla --data <PTSDB001> --out <GXOR0001.bin> [--max-series N]
+//   smoke          quick in-memory scale & query probe
+
+priv fn run_smoke() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n_series: u64 = 10_000u64
+    let n_samples_per_series: u64 = 50u64
+    let t_start: u64 = std.perf.now_ns()
+    let head = tsdb.head.Head.with_capacity(n_series, 120u16)
+    let app = tsdb.head.HeadAppender.with_capacity(n_series)
+
+    let job_names: [str; 4] = ["api", "worker", "ingest", "query"]
+    let env_names: [str; 2] = ["prod", "staging"]
+    let refs: Vec<u32> = Vec.with_capacity(n_series)
+    for i in 0u64..n_series {
+        let host_s = "host-$i"
+        let (r, _) = head.get_or_create_series(
+            ["__name__", "job", "env", "instance"],
+            ["http_requests_total", job_names[i % 4u64].clone(), env_names[i % 2u64].clone(), host_s],
+        )
+        refs.push(r)
+    }
+    let t_created: u64 = std.perf.now_ns()
+
+    for step in 0u64..n_samples_per_series {
+        let ts: i64 = (1_700_000_000_000u64 + step * 15_000u64).to_i64()
+        for i in 0u64..n_series {
+            app.append(refs[i], ts, (step * 10u64 + (i % 100u64)).to_f64())
+        }
+        let _ = tsdb.head.commit_mem(mut head, mut app)
+    }
+    let t_ingested: u64 = std.perf.now_ns()
+
+    let q_res = tsdb.head.query_range(
+        head,
+        [
+            tsdb.index.Matcher.Eq { name: "job", value: "api" },
+            tsdb.index.Matcher.Eq { name: "env", value: "prod" },
+        ],
+        1_700_000_000_000i64,
+        1_700_000_750_000i64,
+        tsdb.head.AggKind.Sum,
+    )
+    let t_queried: u64 = std.perf.now_ns()
+
+    let st = head.stats()
+    let create_ms: u64 = (t_created - t_start) / 1_000_000u64
+    let ingest_ms: u64 = (t_ingested - t_created) / 1_000_000u64
+    let query_us: u64 = (t_queried - t_ingested) / 1_000u64
+    std.sys.Stdio.write_out(
+        "tsdb-blood smoke: series=${st.num_series} samples=${st.total_samples} syms=${st.num_symbols} create_ms=$create_ms ingest_ms=$ingest_ms query_us=$query_us matched=${q_res.len()}\n",
+    )?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            if args.len() == 0u64 || args[0u64] == "smoke" {
+                run_smoke()?
+                return 0u8
+            }
+            let cmd: str = args[0u64]
+            let sub: [str] = args.view_of()[1u64..args.len()]
+            if cmd == "ingest" {
+                tsdb.bench_cli.cmd_ingest(sub)?
+            } else if cmd == "replay" {
+                tsdb.bench_cli.cmd_replay(sub)?
+            } else if cmd == "query" {
+                tsdb.bench_cli.cmd_query(sub)?
+            } else if cmd == "export-gorilla" {
+                tsdb.bench_cli.cmd_export_gorilla(sub)?
+            } else {
+                std.sys.Stdio.eprintln("tsdb-blood: unknown subcommand '$cmd' (expected ingest|replay|query|export-gorilla|smoke)")
+                return 2u8
+            }
+            0u8
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("tsdb-blood: io error ($kind) at '$path'")
+                1u8
+            }
+            tsdb.wal.WalError.CorruptSegment { seg_num, offset } => {
+                std.sys.Stdio.eprintln("tsdb-blood: corrupt WAL segment $seg_num at offset $offset")
+                1u8
+            }
+            tsdb.bench_cli.CliError.BadArgs { msg } => {
+                std.sys.Stdio.eprintln("tsdb-blood: bad args: $msg")
+                2u8
+            }
+            tsdb.bench_cli.CliError.BadDataset { msg } => {
+                std.sys.Stdio.eprintln("tsdb-blood: bad dataset: $msg")
+                1u8
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Built-in `blood bench` micro-benchmarks
+// ============================================================================
+
+pub fn bench_xor_encode_120(mut b: std.perf.Bencher) -> u64 {
+    let chunk = std.bytes.Bytes.with_capacity(512u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        tsdb.xor.init_chunk_buf(mut chunk)
+        let st = tsdb.xor.XorState.empty()
+        let t: i64 = 1_700_000_000_000i64
+        for i in 0u64..120u64 {
+            tsdb.xor.append_sample(mut chunk, mut st, t + (i * 15_000u64).to_i64(), 100.0 + i.to_f64() * 0.25)
+        }
+        acc = acc.wrapping_add(chunk.len())
+    }
+    acc
+}
+
+pub fn bench_xor_decode_120(mut b: std.perf.Bencher) -> u64 {
+    let c = tsdb.xor.XorChunk.new()
+    let t: i64 = 1_700_000_000_000i64
+    for i in 0u64..120u64 {
+        c.append(t + (i * 15_000u64).to_i64(), 100.0 + i.to_f64() * 0.25)
+    }
+    let raw: [u8] = c.bytes_view()
+    let acc: u64 = 0u64
+    while b.step() {
+        let sa = tsdb.xor.SeriesAggAcc.empty()
+        tsdb.xor.scan_chunk_range_mode(raw, 0i64, 9_999_999_999_999i64, false, mut sa)
+        acc = acc.wrapping_add(sa.count)
+    }
+    acc
+}
+
+pub fn bench_crc32c_64k(mut b: std.perf.Bencher) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    for i in 0u64..65536u64 {
+        buf.push_byte((i & 255u64).to_u8())
+    }
+    let raw: [u8] = buf.view_of()
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(std.hash.crc32c(raw).to_u64())
+    }
+    acc
+}
+
+pub fn bench_simd_intersect_10k(mut b: std.perf.Bencher) -> u64 {
+    let a: Vec<u32> = Vec.with_capacity(10_000u64)
+    let bb: Vec<u32> = Vec.with_capacity(10_000u64)
+    for i in 0u64..10_000u64 {
+        a.push((i * 2u64).to_u32())
+        bb.push((i * 3u64).to_u32())
+    }
+    let out: Vec<u32> = Vec.with_capacity(5000u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        tsdb.index.intersect_sorted_u32_into(a.view_of(), bb.view_of(), mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}

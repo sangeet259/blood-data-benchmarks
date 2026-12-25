@@ -1,0 +1,758 @@
+namespace tsdb.wal
+
+// Segmented binary Write-Ahead Log (WAL) with CRC32C checksums, Prometheus-style
+// delta-varint sample batches, optional Snappy compression (`pkg/snappy`), configurable
+// sync policy (page-cache vs fdatasync/fsync), and zero-copy streaming torn-tail replay.
+//
+// Polymorphic over `needs { std.sys.Fs }`: the exact same code runs against real Linux
+// files (`std.sys.Host`) and deterministic fault-injection (`std.sim.SimDisk` + `std.sys.SimFs`).
+
+pub const REC_SERIES: u8 = 1u8
+pub const REC_SAMPLES: u8 = 2u8
+pub const REC_FLAG_SNAPPY: u8 = 0x80u8
+pub const FRAME_HEADER_LEN: u64 = 9u64
+pub const DEFAULT_SEGMENT_SIZE: u64 = 134_217_728u64 // 128 MiB (matches Prometheus TSDB)
+pub const MAX_DECOMP_RECORD_BYTES: u64 = 67_108_864u64 // 64 MiB safety cap
+
+@derive(Copy, Eq, Show)
+pub enum SyncPolicy {
+    None
+    Ordered
+    Stable
+}
+
+@derive(Copy, Eq, Show)
+pub enum WalCompression {
+    None
+    Snappy
+}
+
+@derive(Copy, Eq, Show)
+pub struct WalConfig {
+    pub segment_size: u64 = DEFAULT_SEGMENT_SIZE
+    pub sync: SyncPolicy = SyncPolicy.None
+    pub compression: WalCompression = WalCompression.None
+}
+
+@derive(Copy, Eq, Show)
+pub enum WalError {
+    CorruptSegment { seg_num: u32, offset: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplayStats {
+    pub segments_read: u32
+    pub records_replayed: u64
+    pub series_replayed: u64
+    pub samples_replayed: u64
+    pub torn_bytes_truncated: u64
+    pub last_segment: u32
+    pub last_valid_len: u64
+}
+
+/// Decoded series entry replayed from a WAL `REC_SERIES` record.
+pub struct WalSeriesEntry {
+    pub series_ref: u32
+    pub names: Vec<str>
+    pub values: Vec<str>
+}
+
+/// Decoded sample replayed from a WAL `REC_SAMPLES` record.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct WalSample {
+    pub series_ref: u32
+    pub ts: i64
+    pub val: f64
+}
+
+/// Formats an 8-digit zero-padded Prometheus-style segment name (`00000000`, `00000001`, ...).
+pub fn format_segment_name(seg_num: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    let div: u32 = 10_000_000u32
+    let rem: u32 = seg_num
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let d: u32 = rem / div
+        b.push_byte((48u32 + d).to_u8())
+        rem = rem - d * div
+        if div >= 10u32 {
+            div = div / 10u32
+        }
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+/// Parses an 8-digit decimal segment filename. Returns `.None` for unrelated files.
+pub fn parse_segment_name(name: str) -> Option<u32> {
+    let bs: [u8] = name
+    if bs.len() != 8u64 { return .None }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let c: u8 = bs[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u32 + (c - 48u8).to_u32()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+pub fn segment_path(dir: str, seg_num: u32) -> str {
+    std.path.join(dir, format_segment_name(seg_num))
+}
+
+@inline
+@overflow(wrap)
+pub fn push_uvarint(mut b: std.bytes.Bytes, v_in: u64) {
+    let x: u64 = v_in
+    while x >= 0x80u64 {
+        b.push_byte(((x & 0x7fu64) | 0x80u64).to_u8())
+        x = x >> 7u64
+    }
+    b.push_byte(x.to_u8())
+}
+
+@inline
+@overflow(wrap)
+pub fn push_zigzag_i64(mut b: std.bytes.Bytes, x: i64) {
+    let ux: u64 = x.to_u64() << 1u64
+    let zz: u64 = if x < 0i64 { ux ^ 0xFFFF_FFFF_FFFF_FFFFu64 } else { ux }
+    push_uvarint(mut b, zz)
+}
+
+@inline
+@overflow(wrap)
+pub fn read_uvarint(data: [u8], mut pos: u64) -> Option<u64> {
+    let n: u64 = data.len()
+    let x: u64 = 0u64
+    let s: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 10u64 {
+        if pos >= n { return .None }
+        let b: u64 = data[pos].to_u64()
+        pos += 1u64
+        if b < 0x80u64 {
+            if k == 9u64 && b > 1u64 { return .None }
+            return .Some(x | (b << s))
+        }
+        x = x | ((b & 0x7fu64) << s)
+        s += 7u64
+        k += 1u64
+    }
+    .None
+}
+
+@inline
+@overflow(wrap)
+pub fn read_zigzag_i64(data: [u8], mut pos: u64) -> Option<i64> {
+    if read_uvarint(data, mut pos) is .Some(ux) {
+        let x: i64 = (ux >> 1u64).to_i64()
+        if (ux & 1u64) != 0u64 {
+            return .Some(x ^ -1i64)
+        }
+        return .Some(x)
+    }
+    .None
+}
+
+/// Loops `Fs.write_at` until every byte of `data` is written (resilient to short writes).
+priv fn write_all_at(fd: std.os.Fd, start_off: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = data.len()
+    let written: u64 = 0u64
+    while written < total {
+        let n: u64 = std.sys.Fs.write_at(fd, start_off + written, data[written..total])?
+        if n == 0u64 {
+            fail std.sys.IoError { kind: std.sys.IoKind.Other(5i32), path: "" }
+        }
+        written += n
+    }
+}
+
+pub fn sync_fd_policy(fd: std.os.Fd, policy: SyncPolicy) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match policy {
+        .None => ()
+        .Ordered => std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        .Stable => std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+}
+
+priv fn sync_dir_if_durable(dir: str, policy: SyncPolicy) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match policy {
+        .None => ()
+        .Ordered | .Stable => {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        }
+    }
+}
+
+/// Lists sorted segment numbers present in `dir`.
+pub fn list_segments(dir: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let segs: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if parse_segment_name(entries[i].name) is .Some(num) {
+            segs.push(num)
+        }
+        i += 1u64
+    }
+    segs.sort()
+    segs
+}
+
+/// Computes total byte size of all WAL segment files in `dir`.
+pub fn dir_size_bytes(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return 0u64 }
+    let segs = list_segments(dir)?
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let st = std.sys.Fs.stat(segment_path(dir, segs[i]))?
+        total += st.len
+        i += 1u64
+    }
+    total
+}
+
+/// Appends a framed record (`rec_type`, `payload`) into `out`, optionally Snappy-compressing
+/// the payload using reusable scratch buffers, then computing the CRC32C header.
+@overflow(wrap)
+pub fn append_framed_record(
+    rec_type: u8,
+    payload: [u8],
+    comp: WalCompression,
+    mut scratch: snappy.CompressScratch,
+    mut comp_buf: Vec<u8>,
+    mut out: std.bytes.Bytes,
+) {
+    let frame_start: u64 = out.len()
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    match comp {
+        .None => {
+            out.push_byte(rec_type)
+            out.push_bytes(payload)
+        }
+        .Snappy => {
+            comp_buf.clear()
+            let ok: bool = try {
+                let _ = snappy.compress_into(payload, mut scratch, mut comp_buf)?
+                true
+            } catch {
+                snappy.Error.Truncated
+                | snappy.Error.Corrupt
+                | snappy.Error.OutputTooLarge
+                | snappy.Error.BadMagic
+                | snappy.Error.UnsupportedChunk
+                | snappy.Error.ChecksumMismatch => false
+            }
+            if ok {
+                out.push_byte(rec_type | REC_FLAG_SNAPPY)
+                out.push_bytes(comp_buf.view_of())
+            } else {
+                out.push_byte(rec_type)
+                out.push_bytes(payload)
+            }
+        }
+    }
+    let payload_len: u64 = out.len() - (frame_start + FRAME_HEADER_LEN)
+    let crc: u32 = std.hash.crc32c(out.view_range(frame_start + 8u64, out.len()))
+    out.put_u32_le(frame_start, payload_len.to_u32())
+    out.put_u32_le(frame_start + 4u64, crc)
+}
+
+/// Encodes a raw (unframed) `REC_SAMPLES` payload into `out`.
+@overflow(wrap)
+pub fn encode_samples_payload(
+    refs: [u32],
+    timestamps: [i64],
+    values: [f64],
+    mut out: std.bytes.Bytes,
+) {
+    let n: u64 = refs.len()
+    if n == 0u64 || timestamps.len() != n || values.len() != n { return }
+    out.push_u32_le(n.to_u32())
+    let prev_ref: u32 = refs[0u64]
+    let prev_ts: i64 = timestamps[0u64]
+    out.push_u32_le(prev_ref)
+    out.push_u64_le(prev_ts.to_u64())
+    out.push_u64_le(std.f64.to_bits(values[0u64]))
+
+    let i: u64 = 1u64
+    while i < n {
+        let r: u32 = refs[i]
+        let t: i64 = timestamps[i]
+        let dr: i64 = r.to_i64() - prev_ref.to_i64()
+        let dt: i64 = t - prev_ts
+        push_zigzag_i64(mut out, dr)
+        push_zigzag_i64(mut out, dt)
+        out.push_u64_le(std.f64.to_bits(values[i]))
+        prev_ref = r
+        prev_ts = t
+        i += 1u64
+    }
+}
+
+/// Encodes an uncompressed framed `REC_SAMPLES` record directly into `out`.
+@overflow(wrap)
+pub fn encode_samples_frame(
+    refs: [u32],
+    timestamps: [i64],
+    values: [f64],
+    mut out: std.bytes.Bytes,
+) {
+    let n: u64 = refs.len()
+    if n == 0u64 || timestamps.len() != n || values.len() != n { return }
+    let frame_start: u64 = out.len()
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_byte(REC_SAMPLES)
+    encode_samples_payload(refs, timestamps, values, mut out)
+    let payload_len: u64 = out.len() - (frame_start + FRAME_HEADER_LEN)
+    let crc: u32 = std.hash.crc32c(out.view_range(frame_start + 8u64, out.len()))
+    out.put_u32_le(frame_start, payload_len.to_u32())
+    out.put_u32_le(frame_start + 4u64, crc)
+}
+
+/// Appends one series `(series_ref, packed_pairs)` to a raw `REC_SERIES` payload buffer.
+pub fn push_series_record_entry(
+    mut out: std.bytes.Bytes,
+    series_ref: u32,
+    syms: tsdb.index.SymTable,
+    pairs: [u64],
+) {
+    out.push_u32_le(series_ref)
+    out.push_u16_le(pairs.len().to_u16())
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let pair: u64 = pairs[i]
+        let nb: [u8] = syms.get_bytes(tsdb.index.pair_name_id(pair))
+        let vb: [u8] = syms.get_bytes(tsdb.index.pair_val_id(pair))
+        out.push_u16_le(nb.len().to_u16())
+        out.push_bytes(nb)
+        out.push_u16_le(vb.len().to_u16())
+        out.push_bytes(vb)
+        i += 1u64
+    }
+}
+
+/// Decodes a `REC_SAMPLES` payload into `out_samples` (appends). Returns `false` on truncation/malformed.
+@overflow(wrap)
+pub fn decode_samples_payload(payload: [u8], mut out_samples: WalSample.SoA) -> bool {
+    let nbytes: u64 = payload.len()
+    if nbytes < 4u64 { return false }
+    let count: u64 = std.bytes.load_u32_le(payload, 0u64).to_u64()
+    if count == 0u64 { return true }
+    if nbytes < 24u64 { return false }
+    let prev_ref: u32 = std.bytes.load_u32_le(payload, 4u64)
+    let prev_ts: i64 = std.bytes.load_i64_le(payload, 8u64)
+    let v0_bits: u64 = std.bytes.load_u64_le(payload, 16u64)
+    out_samples.push(WalSample {
+        series_ref: prev_ref
+        ts: prev_ts
+        val: std.f64.from_bits(v0_bits)
+    })
+
+    let pos: u64 = 24u64
+    let i: u64 = 1u64
+    while i < count {
+        let opt_dr = read_zigzag_i64(payload, mut pos)
+        let dr: i64 = if opt_dr is .Some(x) { x } else { return false }
+        let opt_dt = read_zigzag_i64(payload, mut pos)
+        let dt: i64 = if opt_dt is .Some(x) { x } else { return false }
+        if pos + 8u64 > nbytes { return false }
+        let v_bits: u64 = std.bytes.load_u64_le(payload, pos)
+        pos += 8u64
+        let r: u32 = (prev_ref.to_i64() + dr).to_u32()
+        let t: i64 = prev_ts + dt
+        out_samples.push(WalSample {
+            series_ref: r
+            ts: t
+            val: std.f64.from_bits(v_bits)
+        })
+        prev_ref = r
+        prev_ts = t
+        i += 1u64
+    }
+    pos == nbytes
+}
+
+/// Decodes a `REC_SERIES` payload into `out_series` (appends). Returns `false` on truncation/malformed.
+pub fn decode_series_payload(payload: [u8], mut out_series: Vec<WalSeriesEntry>) -> bool {
+    let nbytes: u64 = payload.len()
+    if nbytes < 4u64 { return false }
+    let count: u64 = std.bytes.load_u32_le(payload, 0u64).to_u64()
+    let pos: u64 = 4u64
+    let i: u64 = 0u64
+    while i < count {
+        if pos + 6u64 > nbytes { return false }
+        let sref: u32 = std.bytes.load_u32_le(payload, pos)
+        let nlbl: u64 = std.bytes.load_u16_le(payload, pos + 4u64).to_u64()
+        pos += 6u64
+        let names: Vec<str> = Vec.with_capacity(nlbl)
+        let values: Vec<str> = Vec.with_capacity(nlbl)
+        let j: u64 = 0u64
+        while j < nlbl {
+            if pos + 2u64 > nbytes { return false }
+            let nlen: u64 = std.bytes.load_u16_le(payload, pos).to_u64()
+            pos += 2u64
+            if pos + nlen + 2u64 > nbytes { return false }
+            let name_s: str = std.text.from_utf8_lossy(payload[pos..(pos + nlen)])
+            pos += nlen
+            let vlen: u64 = std.bytes.load_u16_le(payload, pos).to_u64()
+            pos += 2u64
+            if pos + vlen > nbytes { return false }
+            let val_s: str = std.text.from_utf8_lossy(payload[pos..(pos + vlen)])
+            pos += vlen
+            names.push(move name_s)
+            values.push(move val_s)
+            j += 1u64
+        }
+        out_series.push(WalSeriesEntry { series_ref: sref, names: move names, values: move values })
+        i += 1u64
+    }
+    pos == nbytes
+}
+
+/// Linear Write-Ahead Log handle managing active segment fd.
+pub linear struct Wal {
+    pub dir: str
+    pub cfg: WalConfig
+    pub cur_seg: u32
+    pub seg_len: u64
+    pub fd: Option<std.os.Fd>
+}
+
+/// Opens or creates a WAL at `dir`, positioning at the end of the latest segment (or segment 0).
+pub fn Wal.open(dir: str, cfg: WalConfig) -> Wal needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let segs = list_segments(dir)?
+    let seg_num: u32 = if segs.len() > 0u64 { segs[segs.len() - 1u64] } else { 0u32 }
+    let created: bool = segs.len() == 0u64
+    let path = segment_path(dir, seg_num)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    let sz: u64 = try { std.sys.Fs.size(fd)? } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    if created {
+        let sync_res = try {
+            sync_fd_policy(fd, cfg.sync)?
+            sync_dir_if_durable(dir, cfg.sync)?
+        }
+        if sync_res is .Err(e) {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    Wal {
+        dir: dir.clone()
+        cfg: cfg
+        cur_seg: seg_num
+        seg_len: sz
+        fd: .Some(move fd)
+    }
+}
+
+/// Rotates to the next segment number (`cur_seg + 1`), syncing the finished segment first
+/// (matching upstream Prometheus `wlog` rollover `fsync` semantics).
+pub fn Wal.rotate(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next_seg: u32 = w.cur_seg + 1u32
+    let next_path = segment_path(w.dir, next_seg)
+    let new_fd = std.sys.Fs.open(next_path, std.sys.OpenHow.ReadWriteCreate)?
+    let old_opt = std.mem.replace(mut w.fd, .Some(move new_fd))
+    match move old_opt {
+        .Some(old_fd) => {
+            let sync_res = try std.sys.Fs.sync(old_fd, std.os.SyncMode.Stable)
+            std.sys.Fs.close(move old_fd)?
+            if sync_res is .Err(e) { fail e }
+        }
+        .None => ()
+    }
+    w.cur_seg = next_seg
+    w.seg_len = 0u64
+    sync_dir_if_durable(w.dir, w.cfg.sync)?
+}
+
+/// Writes pre-framed bytes in `data` atomically to the active WAL segment,
+/// rotating beforehand if `seg_len + data.len() > cfg.segment_size` and syncing per `cfg.sync`.
+pub fn Wal.append_raw(mut w: Wal, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data.len() == 0u64 { return }
+    if w.seg_len > 0u64 && w.seg_len + data.len() > w.cfg.segment_size {
+        w.rotate()?
+    }
+    if w.fd is .Some(fd) {
+        write_all_at(fd, w.seg_len, data)?
+        sync_fd_policy(fd, w.cfg.sync)?
+        w.seg_len += data.len()
+    }
+}
+
+/// Explicitly syncs the active segment with `mode`.
+pub fn Wal.sync(w: Wal, mode: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.fd is .Some(fd) {
+        std.sys.Fs.sync(fd, mode)?
+    }
+}
+
+/// Removes all WAL segments with segment number `< keep_from_seg` (checkpoint truncation).
+pub fn Wal.truncate_before(w: Wal, keep_from_seg: u32) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let segs = list_segments(w.dir)?
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let s: u32 = segs[i]
+        if s < keep_from_seg && s < w.cur_seg {
+            std.sys.Fs.remove(segment_path(w.dir, s))?
+            removed += 1u32
+        }
+        i += 1u64
+    }
+    if removed > 0u32 {
+        sync_dir_if_durable(w.dir, w.cfg.sync)?
+    }
+    removed
+}
+
+/// Closes the linear `Wal`, syncing the active segment first (matching upstream Prometheus `wlog.Close()`).
+pub fn Wal.close(move w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Wal { fd, .. } = move w
+    match move fd {
+        .Some(f) => {
+            let sync_res = try std.sys.Fs.sync(f, std.os.SyncMode.Stable)
+            std.sys.Fs.close(move f)?
+            if sync_res is .Err(e) { fail e }
+        }
+        .None => ()
+    }
+}
+
+/// Quietly closes `Wal` for use with `defer`.
+pub fn Wal.close_quiet(move w: Wal) needs { std.sys.Fs } {
+    let Wal { fd, .. } = move w
+    match move fd {
+        .Some(f) => std.sys.Fs.close_quiet(move f)
+        .None => ()
+    }
+}
+
+/// Fills `buf` from `fd` until at least `want` unread bytes exist after `pos` (or EOF).
+/// Uses a read cursor + threshold compaction (never O(N^2) eager front compaction).
+@inline
+pub fn fill_wal_buf(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    mut pos: u64,
+    mut eof: bool,
+    want: u64,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if buf.len() - pos >= want { return true }
+    if pos > 0u64 {
+        let rem: u64 = buf.len() - pos
+        if rem == 0u64 {
+            buf.clear()
+            pos = 0u64
+        } else if pos >= 131_072u64 || buf.cap() - buf.len() < want {
+            buf.copy_within(0u64, pos, rem)
+            buf.truncate(rem)
+            pos = 0u64
+        }
+    }
+    if buf.len() - pos < want {
+        let need_more: u64 = want - (buf.len() - pos)
+        buf.reserve(if need_more > 65536u64 { need_more } else { 65536u64 })
+    }
+    while buf.len() - pos < want && !eof {
+        let n: u64 = std.sys.Fs.read_some(fd, mut buf)?
+        if n == 0u64 {
+            eof = true
+            break
+        }
+    }
+    buf.len() - pos >= want
+}
+
+/// Streaming zero-intermediate-buffer WAL replayer: reads segments through a 256 KiB
+/// sliding buffer (keeping peak VmHWM minimal even on 128 MiB segments), validates CRC32C
+/// (and Snappy decompression when flagged) on every record, and invokes `on_record`.
+///
+/// On the final segment, any torn header, truncated payload, bad CRC32C, or corrupt Snappy
+/// stream is cleanly truncated back to `last_valid_off` and synced.
+pub fn replay_wal_stream(
+    dir: str,
+    sync_on_repair: SyncPolicy,
+    on_record: (u8, [u8]) -> Option<u64>,
+) -> ReplayStats needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
+    if !std.sys.Fs.exists(dir)? {
+        return ReplayStats {
+            segments_read: 0u32
+            records_replayed: 0u64
+            series_replayed: 0u64
+            samples_replayed: 0u64
+            torn_bytes_truncated: 0u64
+            last_segment: 0u32
+            last_valid_len: 0u64
+        }
+    }
+    let segs = list_segments(dir)?
+    let num_segs: u64 = segs.len()
+    let records_replayed: u64 = 0u64
+    let series_replayed: u64 = 0u64
+    let samples_replayed: u64 = 0u64
+    let torn_bytes: u64 = 0u64
+    let last_seg: u32 = 0u32
+    let last_valid: u64 = 0u64
+
+    let seg_buf = std.bytes.Bytes.with_capacity(262_144u64)
+    let decomp_scratch = snappy.DecompressScratch.new()
+    let decomp_buf: Vec<u8> = Vec.with_capacity(65536u64)
+
+    let si: u64 = 0u64
+    while si < num_segs {
+        let seg_num: u32 = segs[si]
+        let is_last: bool = si + 1u64 == num_segs
+        let path = segment_path(dir, seg_num)
+
+        let file_len: u64 = 0u64
+        let valid_pos: u64 = 0u64
+        let hit_torn: bool = false
+
+        {
+            let rfd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move rfd)
+            file_len = std.sys.Fs.size(rfd)?
+            seg_buf.clear()
+            let pos: u64 = 0u64
+            let eof: bool = false
+
+            while valid_pos < file_len {
+                if !fill_wal_buf(rfd, mut seg_buf, mut pos, mut eof, FRAME_HEADER_LEN)? {
+                    if is_last { hit_torn = true; break }
+                    fail WalError.CorruptSegment { seg_num: seg_num, offset: valid_pos }
+                }
+                let payload_len: u64 = std.bytes.load_u32_le(seg_buf.view_of(), pos).to_u64()
+                let want_crc: u32 = std.bytes.load_u32_le(seg_buf.view_of(), pos + 4u64)
+                let raw_type: u8 = seg_buf.byte(pos + 8u64)
+                let is_snappy: bool = (raw_type & REC_FLAG_SNAPPY) != 0u8
+                let base_type: u8 = raw_type & 0x7fu8
+                if base_type != REC_SERIES && base_type != REC_SAMPLES {
+                    if is_last { hit_torn = true; break }
+                    fail WalError.CorruptSegment { seg_num: seg_num, offset: valid_pos }
+                }
+                if payload_len > file_len - valid_pos - FRAME_HEADER_LEN {
+                    if is_last { hit_torn = true; break }
+                    fail WalError.CorruptSegment { seg_num: seg_num, offset: valid_pos }
+                }
+                let frame_len: u64 = FRAME_HEADER_LEN + payload_len
+                if !fill_wal_buf(rfd, mut seg_buf, mut pos, mut eof, frame_len)? {
+                    if is_last { hit_torn = true; break }
+                    fail WalError.CorruptSegment { seg_num: seg_num, offset: valid_pos }
+                }
+                let raw: [u8] = seg_buf.view_of()
+                let frame_end: u64 = pos + frame_len
+                let got_crc: u32 = std.hash.crc32c(raw[(pos + 8u64)..frame_end])
+                if got_crc != want_crc {
+                    if is_last { hit_torn = true; break }
+                    fail WalError.CorruptSegment { seg_num: seg_num, offset: valid_pos }
+                }
+                let raw_payload: [u8] = raw[(pos + FRAME_HEADER_LEN)..frame_end]
+                let applied: Option<u64> = if is_snappy {
+                    decomp_buf.clear()
+                    let dec_ok: bool = try {
+                        let _ = snappy.decompress_with_scratch_into(
+                            raw_payload,
+                            MAX_DECOMP_RECORD_BYTES,
+                            mut decomp_scratch,
+                            mut decomp_buf,
+                        )?
+                        true
+                    } catch {
+                        snappy.Error.Truncated
+                        | snappy.Error.Corrupt
+                        | snappy.Error.OutputTooLarge
+                        | snappy.Error.BadMagic
+                        | snappy.Error.UnsupportedChunk
+                        | snappy.Error.ChecksumMismatch => false
+                    }
+                    if !dec_ok {
+                        .None
+                    } else {
+                        on_record(base_type, decomp_buf.view_of())
+                    }
+                } else {
+                    on_record(base_type, raw_payload)
+                }
+
+                if applied is .Some(cnt) {
+                    if base_type == REC_SERIES {
+                        series_replayed += cnt
+                    } else {
+                        samples_replayed += cnt
+                    }
+                    records_replayed += 1u64
+                    pos = frame_end
+                    valid_pos += frame_len
+                    if pos == seg_buf.len() {
+                        seg_buf.clear()
+                        pos = 0u64
+                    }
+                } else {
+                    if is_last { hit_torn = true; break }
+                    fail WalError.CorruptSegment { seg_num: seg_num, offset: valid_pos }
+                }
+            }
+        }
+
+        if hit_torn {
+            torn_bytes += file_len - valid_pos
+            let repair_fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+            defer std.sys.Fs.close_quiet(move repair_fd)
+            std.sys.Fs.truncate(repair_fd, valid_pos)?
+            sync_fd_policy(repair_fd, sync_on_repair)?
+        }
+        last_seg = seg_num
+        last_valid = valid_pos
+        si += 1u64
+    }
+
+    ReplayStats {
+        segments_read: num_segs.to_u32()
+        records_replayed: records_replayed
+        series_replayed: series_replayed
+        samples_replayed: samples_replayed
+        torn_bytes_truncated: torn_bytes
+        last_segment: last_seg
+        last_valid_len: last_valid
+    }
+}
+
+/// Convenience WAL replayer into owned `WalSeriesEntry` + `WalSample.SoA` buffers.
+pub fn replay_wal(
+    dir: str,
+    sync_on_repair: SyncPolicy,
+    mut out_series: Vec<WalSeriesEntry>,
+    mut out_samples: WalSample.SoA,
+) -> ReplayStats needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
+    replay_wal_stream(dir, sync_on_repair, { (base_type: u8, payload: [u8]) -> Option<u64> =>
+        if base_type == REC_SERIES {
+            let before_s: u64 = out_series.len()
+            if !decode_series_payload(payload, mut out_series) {
+                out_series.truncate(before_s)
+                .None
+            } else {
+                .Some(out_series.len() - before_s)
+            }
+        } else {
+            let before_p: u64 = out_samples.len()
+            if !decode_samples_payload(payload, mut out_samples) {
+                out_samples.truncate(before_p)
+                .None
+            } else {
+                .Some(out_samples.len() - before_p)
+            }
+        }
+    })?
+}

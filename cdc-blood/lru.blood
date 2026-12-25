@@ -1,0 +1,418 @@
+namespace cdc_blood
+
+priv const LRU_NONE: u32 = 0xFFFF_FFFFu32
+priv const INLINE_KEY_MAX: u64 = 40u64
+priv const KEY_OVERFLOW_BIT: u32 = 0x8000_0000u32
+
+/// Single 64-byte cache-line-aligned LRU node:
+/// `hash` (8) + `prev` (4) + `next` (4) + `key_len` (4) + `pad` (4) + `key[40]` (40) = 64 bytes!
+/// Touching any slot during lookup or eviction fetches ALL metadata + up to 40 key bytes
+/// in ONE single L2/L3 cache line fetch (down from 5 separate arrays!).
+@repr(C)
+@align(64)
+@derive(Copy)
+priv struct LruSlot {
+    hash: u64
+    prev: u32
+    next: u32
+    key_len: u32
+    pad: u32
+    key: [u8; 40]
+}
+
+priv fn empty_lru_slot() -> LruSlot {
+    LruSlot {
+        hash: 0u64,
+        prev: LRU_NONE,
+        next: LRU_NONE,
+        key_len: 0u32,
+        pad: 0u32,
+        key: [0u8; 40],
+    }
+}
+
+/// Compact O(1) bounded LRU deduplication cache.
+/// - Open-addressed linear-probing hash table (`buckets` packing `(hash_tag_32 << 32) | (slot + 1)`)
+///   with tombstone-free backward-shift deletion.
+/// - Single-cache-line 64B `LruSlot` arena (intrusive doubly-linked list + 40B inline key).
+/// - Cold overflow `Map<u32, Vec<u8>>` for arbitrary keys > 40 bytes.
+/// - Lazy growth up to `cap` for fast cold start and minimal RSS.
+pub struct DedupLru {
+    priv cap: u64
+    priv len: u64
+    priv alloc_slots: u64
+    priv mask: u64
+    priv buckets: Vec<u64>
+    priv slots: Vec<LruSlot>
+    priv overflow_keys: Map<u32, Vec<u8>>
+    priv head: u32
+    priv tail: u32
+}
+
+@inline
+@overflow(wrap)
+priv fn next_pow2_min(n: u64, min_v: u64) -> u64 {
+    let p: u64 = min_v
+    while p < n && p < (1u64 << 62) {
+        p = p << 1u64
+    }
+    p
+}
+
+pub fn DedupLru.new(cap: u64) -> DedupLru {
+    if cap == 0u64 {
+        return DedupLru {
+            cap: 0u64,
+            len: 0u64,
+            alloc_slots: 0u64,
+            mask: 0u64,
+            buckets: [],
+            slots: [],
+            overflow_keys: Map.new<u32, Vec<u8>>(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+        }
+    }
+    let init_slots: u64 = if cap < 1024u64 { cap } else { 1024u64 }
+    let table_cap: u64 = next_pow2_min(init_slots * 2u64, 16u64)
+    DedupLru {
+        cap,
+        len: 0u64,
+        alloc_slots: init_slots,
+        mask: table_cap - 1u64,
+        buckets: Vec.filled<u64>(table_cap, 0u64),
+        slots: Vec.filled<LruSlot>(init_slots, empty_lru_slot()),
+        overflow_keys: Map.new<u32, Vec<u8>>(),
+        head: LRU_NONE,
+        tail: LRU_NONE,
+    }
+}
+
+pub fn DedupLru.len(lru: DedupLru) -> u64 {
+    lru.len
+}
+
+pub fn DedupLru.cap(lru: DedupLru) -> u64 {
+    lru.cap
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bytes_eq_fast(a: [u8], b: [u8], len: u64) -> bool {
+    if a.len() < len || b.len() < len {
+        return false
+    }
+    let i: u64 = 0u64
+    while len - i >= 8u64 {
+        if std.bytes.load_u64_le(a, i) != std.bytes.load_u64_le(b, i) {
+            return false
+        }
+        i += 8u64
+    }
+    while i < len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@cold
+priv fn slot_key_eq_overflow(lru: DedupLru, slot: u32, key: [u8]) -> bool {
+    if lru.overflow_keys.get_view(slot) is .Some(ov) {
+        if ov.len() != key.len() {
+            return false
+        }
+        return bytes_eq_fast(ov.view_of(), key, key.len())
+    }
+    false
+}
+
+@cold
+priv fn store_slot_key_overflow(mut lru: DedupLru, slot: u32, key: [u8]) {
+    let idx = slot.to_u64()
+    if idx >= lru.slots.len() {
+        return
+    }
+    let copy: Vec<u8> = Vec.with_capacity(key.len())
+    for b in key {
+        copy.push(b)
+    }
+    lru.slots[idx].key_len = KEY_OVERFLOW_BIT | (key.len().to_u32() & 0x7FFF_FFFFu32)
+    lru.overflow_keys.insert(slot, move copy)
+}
+
+@cold
+priv fn clear_overflow(mut lru: DedupLru, slot: u32) {
+    let _ = lru.overflow_keys.remove(slot)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_inline_key(mut dst: [u8; 40], key: [u8]) {
+    let klen = key.len()
+    let n = if klen <= 40u64 { klen } else { 40u64 }
+    let i: u64 = 0u64
+    while n - i >= 8u64 {
+        let w = std.bytes.load_u64_le(key, i)
+        std.bytes.store_u64_le_slice(mut dst, i, w)
+        i += 8u64
+    }
+    while i < n {
+        dst[i] = key[i]
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn detach_node(mut lru: DedupLru, slot: u32) {
+    let idx = slot.to_u64()
+    let ns = lru.slots.len()
+    if idx >= ns { return }
+    let p = lru.slots[idx].prev
+    let n = lru.slots[idx].next
+    if p != LRU_NONE {
+        let pi = p.to_u64()
+        if pi < ns { lru.slots[pi].next = n }
+    } else {
+        lru.head = n
+    }
+    if n != LRU_NONE {
+        let ni = n.to_u64()
+        if ni < ns { lru.slots[ni].prev = p }
+    } else {
+        lru.tail = p
+    }
+    lru.slots[idx].prev = LRU_NONE
+    lru.slots[idx].next = LRU_NONE
+}
+
+@inline
+@overflow(wrap)
+priv fn push_front(mut lru: DedupLru, slot: u32) {
+    let idx = slot.to_u64()
+    let ns = lru.slots.len()
+    if idx >= ns { return }
+    let old_head = lru.head
+    lru.slots[idx].prev = LRU_NONE
+    lru.slots[idx].next = old_head
+    if old_head != LRU_NONE {
+        let hi = old_head.to_u64()
+        if hi < ns { lru.slots[hi].prev = slot }
+    } else {
+        lru.tail = slot
+    }
+    lru.head = slot
+}
+
+@inline
+@overflow(wrap)
+priv fn move_to_front(mut lru: DedupLru, slot: u32) {
+    if lru.head == slot {
+        return
+    }
+    detach_node(mut lru, slot)
+    push_front(mut lru, slot)
+}
+
+@inline
+@overflow(wrap)
+priv fn table_insert_slot(mut lru: DedupLru, slot: u32, hash: u64) {
+    let blen = lru.buckets.len()
+    let mask = lru.mask
+    if blen == 0u64 || mask >= blen { return }
+    let tag: u64 = hash & 0xFFFF_FFFF_0000_0000u64
+    let entry: u64 = tag | (slot.to_u64() + 1u64)
+    let pos: u64 = (hash >> 32u64) & mask
+    loop {
+        if lru.buckets[pos] == 0u64 {
+            lru.buckets[pos] = entry
+            return
+        }
+        pos = (pos + 1u64) & mask
+    }
+}
+
+/// Tombstone-free backward-shift deletion for linear probing.
+/// Because bucket index is `(hash >> 32) & mask`, each entry's ideal slot is directly
+/// `(e >> 32) & mask` — ZERO random dereferences into `lru.slots[]` during deletion!
+@inline
+@overflow(wrap)
+priv fn table_delete_slot(mut lru: DedupLru, slot: u32, hash: u64) {
+    let blen = lru.buckets.len()
+    let mask = lru.mask
+    if blen == 0u64 || mask >= blen { return }
+    let want_lo: u64 = slot.to_u64() + 1u64
+    let pos: u64 = (hash >> 32u64) & mask
+    loop {
+        let e = lru.buckets[pos]
+        if e == 0u64 {
+            return
+        }
+        if (e & 0xFFFF_FFFFu64) == want_lo {
+            break
+        }
+        pos = (pos + 1u64) & mask
+    }
+    let hole: u64 = pos
+    let cur: u64 = (hole + 1u64) & mask
+    loop {
+        let e = lru.buckets[cur]
+        if e == 0u64 {
+            lru.buckets[hole] = 0u64
+            return
+        }
+        let ideal = (e >> 32u64) & mask
+        if ((hole - ideal) & mask) < ((cur - ideal) & mask) {
+            lru.buckets[hole] = e
+            hole = cur
+        }
+        cur = (cur + 1u64) & mask
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn grow_lru(mut lru: DedupLru) {
+    let next_slots = lru.alloc_slots * 2u64
+    let new_slots = if next_slots > lru.cap { lru.cap } else { next_slots }
+    if new_slots <= lru.alloc_slots {
+        return
+    }
+    let add = new_slots - lru.alloc_slots
+    let z = empty_lru_slot()
+    for _ in 0..add {
+        lru.slots.push(z)
+    }
+    lru.alloc_slots = new_slots
+
+    let want_table = next_pow2_min(new_slots * 2u64, 16u64)
+    if want_table > lru.buckets.len() {
+        lru.buckets = Vec.filled<u64>(want_table, 0u64)
+        lru.mask = want_table - 1u64
+        let i: u64 = 0u64
+        while i < lru.len {
+            table_insert_slot(mut lru, i.to_u32(), lru.slots[i].hash)
+            i += 1u64
+        }
+    }
+}
+
+/// Checks if `key` is already in the bounded LRU cache.
+/// - Returns `true` if `key` was present (duplicate), promoting it to MRU.
+/// - Returns `false` if `key` was absent (new), inserting it at MRU and evicting LRU tail if full.
+@inline(never)
+@overflow(wrap)
+pub fn DedupLru.check_and_insert(mut lru: DedupLru, key: [u8], hash: u64) -> bool {
+    if lru.cap == 0u64 {
+        return false
+    }
+    let blen = lru.buckets.len()
+    let mask = lru.mask
+    let ns = lru.slots.len()
+    if blen == 0u64 || mask >= blen {
+        return false
+    }
+    let tag: u64 = hash & 0xFFFF_FFFF_0000_0000u64
+    let pos: u64 = (hash >> 32u64) & mask
+    let klen = key.len()
+    loop {
+        let e = lru.buckets[pos]
+        if e == 0u64 {
+            break
+        }
+        if (e & 0xFFFF_FFFF_0000_0000u64) == tag {
+            let s_idx = (e & 0xFFFF_FFFFu64) - 1u64
+            if s_idx < ns && lru.slots[s_idx].hash == hash {
+                let raw_len = lru.slots[s_idx].key_len
+                let hit = if (raw_len & KEY_OVERFLOW_BIT) == 0u32 {
+                    raw_len.to_u64() == klen && bytes_eq_fast(lru.slots[s_idx].key, key, klen)
+                } else {
+                    slot_key_eq_overflow(lru, s_idx.to_u32(), key)
+                }
+                if hit {
+                    move_to_front(mut lru, s_idx.to_u32())
+                    return true
+                }
+            }
+        }
+        pos = (pos + 1u64) & mask
+    }
+
+    // Not found: allocate new slot or evict LRU tail
+    let slot: u32 = 0u32
+    let direct_insert: bool = false
+    if lru.len < lru.cap {
+        if lru.len >= lru.alloc_slots {
+            grow_lru(mut lru)
+        } else {
+            direct_insert = true
+        }
+        slot = lru.len.to_u32()
+        lru.len += 1u64
+    } else {
+        slot = lru.tail
+        let tidx = slot.to_u64()
+        let old_hash = lru.slots[tidx].hash
+        table_delete_slot(mut lru, slot, old_hash)
+        detach_node(mut lru, slot)
+    }
+
+    let idx = slot.to_u64()
+    if (lru.slots[idx].key_len & KEY_OVERFLOW_BIT) != 0u32 {
+        clear_overflow(mut lru, slot)
+    }
+    lru.slots[idx].hash = hash
+    if klen <= INLINE_KEY_MAX {
+        lru.slots[idx].key_len = klen.to_u32()
+        copy_inline_key(mut lru.slots[idx].key, key)
+    } else {
+        store_slot_key_overflow(mut lru, slot, key)
+    }
+    push_front(mut lru, slot)
+    if direct_insert {
+        lru.buckets[pos] = tag | (slot.to_u64() + 1u64)
+    } else {
+        table_insert_slot(mut lru, slot, hash)
+    }
+    false
+}
+
+/// Read-only membership test (used by unit tests & model assertions).
+@overflow(wrap)
+pub fn DedupLru.contains(lru: DedupLru, key: [u8], hash: u64) -> bool {
+    if lru.cap == 0u64 || lru.len == 0u64 {
+        return false
+    }
+    let blen = lru.buckets.len()
+    let mask = lru.mask
+    let ns = lru.slots.len()
+    if blen == 0u64 || mask >= blen {
+        return false
+    }
+    let tag: u64 = hash & 0xFFFF_FFFF_0000_0000u64
+    let pos: u64 = (hash >> 32u64) & mask
+    let klen = key.len()
+    loop {
+        let e = lru.buckets[pos]
+        if e == 0u64 {
+            return false
+        }
+        if (e & 0xFFFF_FFFF_0000_0000u64) == tag {
+            let s_idx = (e & 0xFFFF_FFFFu64) - 1u64
+            if s_idx < ns && lru.slots[s_idx].hash == hash {
+                let raw_len = lru.slots[s_idx].key_len
+                if (raw_len & KEY_OVERFLOW_BIT) == 0u32 {
+                    if raw_len.to_u64() == klen && bytes_eq_fast(lru.slots[s_idx].key, key, klen) {
+                        return true
+                    }
+                } else if slot_key_eq_overflow(lru, s_idx.to_u32(), key) {
+                    return true
+                }
+            }
+        }
+        pos = (pos + 1u64) & mask
+    }
+}

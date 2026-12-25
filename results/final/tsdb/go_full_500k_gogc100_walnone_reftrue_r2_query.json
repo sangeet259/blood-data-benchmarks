@@ -1,0 +1,95 @@
+{
+  "engine": "prometheus-tsdb-go",
+  "prometheus_version": "v0.317.0 (v3.17.0)",
+  "gogc": "100",
+  "iterations": 5,
+  "mint": 1699999999000,
+  "maxt": 1700000301000,
+  "total_suite_median_ms": 668.587,
+  "mem": {
+    "vm_rss_kib": 940848,
+    "vm_hwm_kib": 940848,
+    "vm_rss_mib": 918.796875,
+    "vm_hwm_mib": 918.796875
+  },
+  "queries": [
+    {
+      "name": "q1_single_series",
+      "matched_series": 1,
+      "total_samples": 20,
+      "sum": 589142,
+      "avg": 29457.1,
+      "min": 26891,
+      "max": 31784,
+      "sum_rate": 17.163663405582312,
+      "median_ms": 0.086,
+      "min_ms": 0.077,
+      "max_ms": 0.109
+    },
+    {
+      "name": "q2_prod_errors",
+      "matched_series": 24995,
+      "total_samples": 499900,
+      "sum": 9902255037.505045,
+      "avg": 19808.47176936396,
+      "min": 0.1,
+      "max": 57292,
+      "sum_rate": 0,
+      "median_ms": 102.159,
+      "min_ms": 101.163,
+      "max_ms": 126.381
+    },
+    {
+      "name": "q3_kafka_messages_rate",
+      "matched_series": 62500,
+      "total_samples": 1250000,
+      "sum": 35943585504,
+      "avg": 28754.8684032,
+      "min": 1002,
+      "max": 57472,
+      "sum_rate": 1043929.809556518,
+      "median_ms": 215.519,
+      "min_ms": 205.518,
+      "max_ms": 228.012
+    },
+    {
+      "name": "q4_regex_cdc_topics",
+      "matched_series": 37503,
+      "total_samples": 750060,
+      "sum": 16213188051.41049,
+      "avg": 21615.854800163306,
+      "min": 0,
+      "max": 57300,
+      "sum_rate": 0,
+      "median_ms": 172.44,
+      "min_ms": 164.678,
+      "max_ms": 186.95
+    },
+    {
+      "name": "q5_high_fanout_cluster",
+      "matched_series": 31250,
+      "total_samples": 625000,
+      "sum": 4152151.265000024,
+      "avg": 6.643442024000038,
+      "min": 0.1,
+      "max": 106.235,
+      "sum_rate": 0,
+      "median_ms": 117.308,
+      "min_ms": 112.908,
+      "max_ms": 131.136
+    },
+    {
+      "name": "q6_half_window_range",
+      "matched_series": 15632,
+      "total_samples": 156375,
+      "sum": 3297501113.299948,
+      "avg": 21087.137415187517,
+      "min": 0,
+      "max": 55931,
+      "sum_rate": 0,
+      "median_ms": 66.072,
+      "min_ms": 63.728,
+      "max_ms": 68.852
+    }
+  ]
+}

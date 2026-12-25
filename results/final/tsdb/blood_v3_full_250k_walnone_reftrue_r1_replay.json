@@ -1,0 +1,18 @@
+{
+  "engine": "tsdb-blood",
+  "blood_version": "0.0.22",
+  "head_mode": "unified-64-stripe",
+  "replay_workers": 4,
+  "wal_compression": "none",
+  "wal_bytes": 112745357,
+  "replay_elapsed_ms": 1399.137848,
+  "recovered_series": 250000,
+  "recovered_samples": 6000000,
+  "torn_bytes_truncated": 0,
+  "post_replay_mem": {
+    "vm_rss_kib": 183516,
+    "vm_hwm_kib": 211632,
+    "vm_rss_mib": 179.21484375,
+    "vm_hwm_mib": 206.671875
+  }
+}
