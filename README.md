@@ -15,9 +15,9 @@ Full raw receipts and tables: **[`results/FINAL_AUDIT_AND_RESULTS.md`](./results
 
 - **Fair ISA (`x86-64-v3`, zero AVX-512):** Primary Blood builds use `blood build --release` (`0 %zmm`). Blood 0.0.22's `std.hash.crc32c` emits pure software CRC32C (`0` hardware `crc32` instructions), whereas OpenJDK 21 and Go 1.26.10 (`348` `crc32` instructions in `bench_prom_tsdb`) use SSE4.2 hardware CRC32C.
 - **Zero `unsafe`, zero FFI** across all three Blood packages.
-- **Trial counts & sessions:** All Prometheus TSDB runs, Blood CDC runs, `tiny_bench` cold-start runs, and Kafka `.log` scans are `n=3` medians. Full 500k Redpanda Connect runs and live Kafka broker runs are `n=1` (narrow margins like `1.14x` and `1.21x` are weak signals). Live Kafka broker baselines were collected in Round 1 and `kafka-blood` in Round 2 on the same idle VM after fixing an unbounded batch directory and an `mmap` buffer thrash.
+- **Trial counts (`runs x iters`) & sessions:** `3x1` medians for Blood CDC, `tiny_bench` cold starts, TSDB ingest/replay/RSS, and Blood `.log` compaction; `3x5` medians for TSDB 6-query suites and Blood `.log` scans; `1x5` for Java `FairJavaScan`; `1x3` for Java `LogCleaner` compaction; and `1x1` for full 500k Redpanda Connect runs and live Kafka broker workloads (narrow single-run margins like `1.14x` and `1.21x` are weak signals). Live Kafka broker baselines were collected in Round 1 and `kafka-blood` in Round 2 on the same idle VM after fixing an unbounded batch directory and an `mmap` buffer thrash.
 - **VM topology:** [`results/sysinfo.txt`](./results/sysinfo.txt) reports 4 vCPUs with 2 L1d/L1i/L2 cache instances (likely 2 physical cores with SMT).
-- **Focused core scope:** These are focused core engines, not full enterprise distributions (no 200+ connectors or Bloblang in `cdc-blood`, no KRaft Raft quorum / ACL / TLS / `__consumer_offsets` in `kafka-blood`, no immutable block compaction / OOO chunks / PromQL / HTTP in `tsdb-blood`). Blood 0.0.22 is early pre-alpha with unaudited crypto/TLS and known ownership-checker gaps.
+- **Focused core scope:** These are focused core engines, not full enterprise distributions (no 200+ connectors or Bloblang in `cdc-blood`, no KRaft Raft quorum / ACL / TLS / `__consumer_offsets` / idempotent sequence tracking or retry dedup in `kafka-blood`, no immutable block compaction / OOO chunks / PromQL / HTTP in `tsdb-blood`). Blood 0.0.22 is early pre-alpha with unaudited crypto/TLS and known ownership-checker gaps.
 
 ---
 
@@ -29,16 +29,16 @@ Full raw receipts and tables: **[`results/FINAL_AUDIT_AND_RESULTS.md`](./results
 
 An unseen 4th runtime config ([`results/final/cdc/pipeline_verifier.yaml`](./results/final/cdc/pipeline_verifier.yaml) / [`pipeline_verifier.json`](./results/final/cdc/pipeline_verifier.json)) with different ops, thresholds, redaction prefix, tier labels, and output columns produced byte-for-byte identical output across Redpanda Connect, `cdc-blood` 1t, and `cdc-blood` 4t (`1,116` lines, SHA-256 `9827d0dd...`).
 
-| Workload (Pinned vCPUs) | Engine & Config | Trials | Wall Time | Throughput | Peak RSS (`wait4`) | Order | Blood Ratio |
+| Workload (Pinned vCPUs) | Engine & Config | Runs x Iters | Wall Time | Throughput | Peak RSS (`wait4`) | Order | Blood Ratio |
 |---|---|---:|---:|---:|---:|---|---|
 | **Binary Size** | Redpanda Connect `v4.125.0` | - | `333.89 MiB` | - | - | - | - |
 | | **`cdc-blood-rel` (`v3`)** | - | **`863.4 KiB`** | - | - | - | **396x smaller** |
-| **Cold Start** (`tiny_bench.c`, `c0`) | Redpanda Connect `v4.125.0` | `n=3` | `757.4 ms` (`751-774`) | - | `212.3 MiB` | Yes | - |
-| | **`cdc-blood-rel` (`v3`)** | `n=3` | **`2.57 ms`** (`2.33-8.70`) | - | **`1.36 MiB`** | Yes | **295x faster, 156x RAM** |
-| **500k, 1 Thread** (`c0`, `GOMAXPROCS=1`) | RC default / batched (`1024`) / tuned+`GOGC=200` | `n=1` | `59.55 s` / `45.52 s` / `41.91 s` | `8.4k` / `11.0k` / `11.9k ev/s` | `268.7` / `279.5` / `337.8 MiB` | Yes | - |
-| | **`cdc-blood-rel` (`v3`)** | `n=3` | **`851.5 ms`** (`850-866`) | **`587,233 ev/s`** | **`12.12 MiB`** | **Yes** | **49.2x vs tuned / 69.9x vs default, 22.2x-27.9x RAM** |
-| **500k, 4 Threads** (`c0-3`, `GOMAXPROCS=4`) | RC default / batched (`1024`) / tuned+`GOGC=200` | `n=1` | `21.07 s` / `13.87 s` / `11.09 s` | `23.7k` / `36.1k` / `45.1k ev/s` | `241.3` / `312.3` / `416.0 MiB` | No | - |
-| | **`cdc-blood-rel` (`v3`)** | `n=3` | **`462.2 ms`** (`453-484`) | **`1,081,811 ev/s`** | **`13.37 MiB`** | **Strict** | **24.0x vs tuned / 45.6x vs default, 18.0x-31.1x RAM** |
+| **Cold Start** (`tiny_bench.c`, `c0`) | Redpanda Connect `v4.125.0` | `3x1` | `757.4 ms` (`751-774`) | - | `212.3 MiB` | Yes | - |
+| | **`cdc-blood-rel` (`v3`)** | `3x1` | **`2.57 ms`** (`2.33-8.70`) | - | **`1.36 MiB`** | Yes | **295x faster, 156x RAM** |
+| **500k, 1 Thread** (`c0`, `GOMAXPROCS=1`) | RC default / batched (`1024`) / tuned+`GOGC=200` | `1x1` | `59.55 s` / `45.52 s` / `41.91 s` | `8.4k` / `11.0k` / `11.9k ev/s` | `268.7` / `279.5` / `337.8 MiB` | Yes | - |
+| | **`cdc-blood-rel` (`v3`)** | `3x1` | **`851.5 ms`** (`850-866`) | **`587,233 ev/s`** | **`12.12 MiB`** | **Yes** | **49.2x vs tuned / 69.9x vs default, 22.2x-27.9x RAM** |
+| **500k, 4 Threads** (`c0-3`, `GOMAXPROCS=4`) | RC default / batched (`1024`) / tuned+`GOGC=200` | `1x1` | `21.07 s` / `13.87 s` / `11.09 s` | `23.7k` / `36.1k` / `45.1k ev/s` | `241.3` / `312.3` / `416.0 MiB` | No | - |
+| | **`cdc-blood-rel` (`v3`)** | `3x1` | **`462.2 ms`** (`453-484`) | **`1,081,811 ev/s`** | **`13.37 MiB`** | **Strict** | **24.0x vs tuned / 45.6x vs default, 18.0x-31.1x RAM** |
 
 `BLOOD_RT_SCRUB=1 blood test --release .` passes `9/9` tests, including `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`, `std.sim.SimDisk` exhaustive `sim_fs_cut_sweep()`, and `pkg/verify` BFS model checking.
 
@@ -48,23 +48,23 @@ An unseen 4th runtime config ([`results/final/cdc/pipeline_verifier.yaml`](./res
 
 ![kafka-blood vs Apache Kafka 4.4.0](./charts/chart_kafka_blood.png)
 
-Implements 14 Kafka 4.x wire APIs, writes Kafka v2 `.log` + 4 KiB sparse `.index` segments (verified `0` errors by unmodified `kafka-dump-log.sh --verify-index-only --deep-iteration`), and streams `Fetch` via kernel `std.sys.Net.sendfile`.
+Implements 14 Kafka 4.x wire APIs (`InitProducerId` hands out monotonic producer IDs so default idempotent Kafka 4.x clients connect unmodified, though per-partition sequence tracking and retry deduplication are not implemented), writes Kafka v2 `.log` + 4 KiB sparse `.index` segments (verified `0` errors by unmodified `kafka-dump-log.sh --verify-index-only --deep-iteration`), and streams `Fetch` via kernel `std.sys.Net.sendfile`.
 
-On the first 32-seed `std.sim.SimDisk` power-loss sweep, newly created `.log`/`.index` segments disappeared after simulated crashes due to a missing parent-directory `fsync` (`Fs.sync_dir_os`). Fixing that in [`kafka-blood/segment.blood`](./kafka-blood/segment.blood) made all `8/8` tests (including `SimDisk` and `pkg/verify`) pass.
+On the first 32-seed `std.sim.SimDisk` power-loss sweep, newly created `.log`/`.index` segments disappeared after simulated crashes due to a missing parent-directory `fsync` (`Fs.sync_dir_os`). Fixing that and propagating directory-sync errors in both [`kafka-blood/segment.blood`](./kafka-blood/segment.blood) and [`kafka-blood/log_engine.blood`](./kafka-blood/log_engine.blood) made all `9/9` release tests pass (including the 32-seed broker crash sweep, a 16-seed compaction crash sweep, and `pkg/verify` BFS checks).
 
-| Workload (Broker `0-1`, Client `2-3`) | Trials | Apache Kafka `4.4.0` (`G1GC` / `ZGC`) | `kafka-blood` (`-rel`, `v3`) | Ratio / Notes |
+| Workload (Broker `0-1`, Client `2-3`) | Runs x Iters (Blood vs Kafka) | Apache Kafka `4.4.0` (`G1GC` / `ZGC`) | `kafka-blood` (`-rel`, `v3`) | Ratio / Notes |
 |---|---:|---:|---:|---|
-| **Cold Start** (`pagecache` / `fsync`) | `n=1` | `4,899-4,914 ms` / `4,272 ms` | **`14.0 ms`** / **`11.5 ms`** | **~350x faster** |
-| **Idle `VmRSS`** | `n=1` | `378.7-394.6 MiB` | **`1.29 MiB`** | **294x-306x less** |
-| **Peak `VmHWM` under load** (`pagecache` / `fsync`) | `n=1` | `970` (G1) / `1,145` (ZGC) / `405 MiB` | **`5.38 MiB`** / **`1.38 MiB`** | **180x-213x** (`pagecache`) / **294x** (`fsync`) |
-| **257 MiB `.log` Scan** (1t vs 1t fair no-SHA256) | `n=3` | `249.1 ms` (`1,032 MB/s`, 1t `FairJavaScan`) | **`156.9 ms`** (`1,638 MB/s`) | **1.59x** (1t vs 1t; Blood 4t scales to `57.0 ms` / `4,511 MB/s`, no 4t Java) |
-| **257 MiB `.log` Compaction** (`fsync`) | `n=3 / n=1` | `1,663.5 ms` (`154.5 MB/s`, `875 MiB`) | **`554.2 ms`** (`463.8 MB/s`, `17 MiB` priv) | **3.00x faster**, bit-exact SHA-256 |
-| **Sequential Fetch** (`sendfile`, 1 MiB) | `n=1` | `293.8-319.0 MB/s` (`p99 4.9-6.1 ms`) | **`562.6 MB/s`** (`p99 1.09 ms`) | **1.76x-1.91x faster** |
-| **Official `kafka-producer-perf-test`** (batch 200k) | `n=1` | `64.6-67.4k msg/s` | **`81.4k msg/s`** | **1.21x-1.26x** (single trial) |
-| **Official `kafka-producer-perf-test`** (low-lat 50k) | `n=1` | `22.7k` (G1) / `27.1k` (ZGC) | **`27.6k msg/s`** | **1.02x tie vs ZGC** (`1.22x` vs G1) |
-| **Official `kafka-consumer-perf-test`** (200k) | `n=1` | `116.7` (G1) / `133.6 MB/s` (ZGC) | `129.2 MB/s` (`rebal 0.54 s`) | **0.97x tie vs ZGC** (client JVM bound) |
-| **Sync 4-conn `wire-client` `b=1` / `b=16`**\* | `n=1` | `14.5k` (`p50 251 us`) / `120.3k msg/s` | **`36.2k`** (`p50 96 us`) / **`137.1k msg/s`** | **2.50x / 1.14x** (\*1 in-flight/conn = RTT-bound, not broker ceiling) |
-| **Literal `fsync-stable` `b=1` / `b=16`** (1 conn) | `n=1` | `145.8` (`p50 6.02`) / `2,140 msg/s` (`p50 6.95`, `p99 14.1 ms`) | `225.9` (`p50 4.05`) / `1,212 msg/s` (`p50 6.33`, `p99 124.6 ms`) | `b=16` median is faster; `overlayfs` tail jitter makes single-run `fsync` inconclusive |
+| **Cold Start** (`pagecache` / `fsync`) | `1x1` | `4,899-4,914 ms` / `4,272 ms` | **`14.0 ms`** / **`11.5 ms`** | **~350x faster** |
+| **Idle `VmRSS`** | `1x1` | `378.7-394.6 MiB` | **`1.29 MiB`** | **294x-306x less** |
+| **Peak `VmHWM` under load** (`pagecache` / `fsync`) | `1x1` | `970` (G1) / `1,145` (ZGC) / `405 MiB` | **`5.38 MiB`** / **`1.38 MiB`** | **180x-213x** (`pagecache`) / **294x** (`fsync`) |
+| **257 MiB `.log` Scan** (1t vs 1t fair no-SHA256) | `3x5` vs `1x5` | `249.1 ms` (`1,032 MB/s`, 1t `FairJavaScan`) | **`156.9 ms`** (`1,638 MB/s`) | **1.59x** (1t vs 1t; Blood 4t scales to `57.0 ms` / `4,511 MB/s`, no 4t Java) |
+| **257 MiB `.log` Compaction** (`fsync` + `sync_dir_os`) | `3x1` vs `1x3` | `1,663.5 ms` (`154.5 MB/s`, `875 MiB`) | **`639.7 ms`** (`401.9 MB/s`, `17 MiB` priv) | **2.60x faster**, bit-exact SHA-256 (`kafka-dump-log.sh` `invalid=0`) |
+| **Sequential Fetch** (`sendfile`, 1 MiB) | `1x1` | `293.8-319.0 MB/s` (`p99 4.9-6.1 ms`) | **`562.6 MB/s`** (`p99 1.09 ms`) | **1.76x-1.91x faster** |
+| **Official `kafka-producer-perf-test`** (batch 200k) | `1x1` | `64.6-67.4k msg/s` | **`81.4k msg/s`** | **1.21x-1.26x** (single run) |
+| **Official `kafka-producer-perf-test`** (low-lat 50k) | `1x1` | `22.7k` (G1) / `27.1k` (ZGC) | **`27.6k msg/s`** | **1.02x tie vs ZGC** (`1.22x` vs G1) |
+| **Official `kafka-consumer-perf-test`** (200k) | `1x1` | `116.7` (G1) / `133.6 MB/s` (ZGC) | `129.2 MB/s` (`rebal 0.54 s`) | **0.97x tie vs ZGC** (client JVM bound) |
+| **Sync 4-conn `wire-client` `b=1` / `b=16`**\* | `1x1` | `14.5k` (`p50 251 us`) / `120.3k msg/s` | **`36.2k`** (`p50 96 us`) / **`137.1k msg/s`** | **2.50x / 1.14x** (\*1 in-flight/conn = RTT-bound, not broker ceiling) |
+| **Literal `fsync-stable` `b=1` / `b=16`** (1 conn) | `1x1` | `145.8` (`p50 6.02`) / `2,140 msg/s` (`p50 6.95`, `p99 14.1 ms`) | `225.9` (`p50 4.05`) / `1,212 msg/s` (`p50 6.33`, `p99 124.6 ms`) | `b=16` is `0.57x` throughput (faster median, `124.6 ms` `p99` spike; noisy `overlayfs` disk) |
 
 ---
 
@@ -72,9 +72,9 @@ On the first 32-seed `std.sim.SimDisk` power-loss sweep, newly created `.log`/`.
 
 ![tsdb-blood vs Prometheus TSDB v3.17.0](./charts/chart_tsdb_prometheus.png)
 
-Single unified 64-stripe concurrent `UnifiedHead`, 4-thread wave-parallel cold WAL replay, bit-exact Gorilla XOR chunks (202/202 verified by Go `chunkenc.FromData`), and runtime `pkg/regex` matchers. All measurements are `n=3` medians for both engines against Go `GOGC=50`, `100`, and `200`, matching all 6 queries across 27/27 live and cold runs (`0` mismatches).
+Single unified 64-stripe concurrent `UnifiedHead`, 4-thread wave-parallel cold WAL replay, bit-exact Gorilla XOR chunks (202/202 verified by Go `chunkenc.FromData`), and runtime `pkg/regex` matchers. Measurements are `3x1` medians for ingest, replay, and RSS and `3x5` medians for the 6-query suite (both engines), compared against Go `GOGC=50`, `100`, and `200`, matching all 6 queries across 27/27 live and cold runs (`0` mismatches).
 
-| Dataset (`wal=none, ref=T`, `n=3`) | Unified 4-vCPU Ingest (Blood vs Best Go) | `tsdb_only` RSS | 4-vCPU Cold WAL Replay | 1t 6-Query Suite (`pkg/regex`) | Query RSS |
+| Dataset (`wal=none, ref=T`) | Unified 4-vCPU Ingest (`3x1`, Blood vs Best Go) | `tsdb_only` RSS (`3x1`) | 4-vCPU Cold WAL Replay (`3x1`) | 1t 6-Query Suite (`3x5`, `pkg/regex`) | Query RSS (`3x1`) |
 |---|---|---|---|---|---|
 | **`full_100k`** (100k x 60 = 6M) | **`8.29`** vs `5.91 M/s` (**1.40x**; Snappy **1.48x**, `ref=F` **1.74x**) | **`117`** vs `165 MiB` (**1.41x**) | **`833`** vs `1,048 ms` (**1.26x**; Snappy **1.33x**) | **`56.8`** vs `199-200 ms` (**3.52x**) | **`117`** vs `269-292 MiB` (**2.31x-2.50x**) |
 | **`full_250k`** (250k x 24 = 6M) | **`7.96`** vs `3.26 M/s` (**2.44x**; Snappy **2.78x**) | **`172`** vs `258 MiB` (**1.50x**) | **`1,115`** vs `1,848-2,093 ms` (**1.66x-1.88x**) | **`79.2`** vs `318-324 ms` (**4.01x**) | **`174`** vs `413-496 MiB` (**2.37x-2.85x**) |
@@ -108,5 +108,5 @@ chmod +x scripts/setup_upstream.sh
 - `tsdb-blood/` - Unified 64-stripe Prometheus TSDB engine in Blood
 - `baselines/` - Unmodified upstream harness code (Go/Java), configs, specs, and runner scripts
 - `charts/` - 2x PNG benchmark charts
-- `results/` - Audit reports (`FINAL_AUDIT_AND_RESULTS.md`, `AUDIT_AND_RESULTS.md`) and raw JSON/log receipts (including `results/final/cdc/cold_start_tiny_bench.json` and `rc_1t_batched_tuned_gogc200.json`)
+- `results/` - Benchmark reports (`FINAL_AUDIT_AND_RESULTS.md`, `AUDIT_AND_RESULTS.md`) and raw JSON/log receipts (including `results/final/cdc/cold_start_tiny_bench.json`, `rc_1t_batched_tuned_gogc200.json`, and `results/final/kafka/blood_rel_compact_retain_r1..3.json`)
 - `scripts/setup_upstream.sh` - End-to-end setup & build script

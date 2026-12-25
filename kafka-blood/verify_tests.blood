@@ -313,6 +313,41 @@ test "SimDisk power-loss sweep: every fsynced batch survives crash and torn tail
     }
 }
 
+test "SimDisk power-loss sweep: fsynced compact_log_file output survives crash" {
+    for seed in 0u64..16u64 {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                let p: PartitionLog = PartitionLog.open("c", 0i32, "/compact_in", DEFAULT_MAX_SEGMENT_BYTES, 128u64, FsyncMode.Stable)?
+                defer PartitionLog.close(move p)
+                for bi in 0u64..4u64 {
+                    let b: std.bytes.Bytes = make_test_batch(0i64, 1_700_000_000_000i64 + bi.to_i64(), 4u64, "dup-")
+                    let bs: [u8] = b.slice_mut(0u64, b.len())
+                    let _ = p.append_batches(mut bs)?
+                }
+                let in_log: str = "/compact_in/00000000000000000000.log"
+                let stats: CompactStats = compact_log_file(in_log, "/compact_out", false, 16_384u64, 128u64, true)?
+                assert stats.out_records == 4u64 && stats.in_records == 16u64
+            }
+            std.sim.Disk.crash(seed)
+            provide { std.sys.SimFs } {
+                let p_out: PartitionLog = PartitionLog.open("c", 0i32, "/compact_out", DEFAULT_MAX_SEGMENT_BYTES, 128u64, FsyncMode.Stable)?
+                defer PartitionLog.close(move p_out)
+                assert p_out.metas.len() == 1u64
+                let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+                let _ = read_all_fd(p_out.log_fds[0u64], mut raw)?
+                let scratch: Vec<u8> = []
+                let st: ScanStats = ScanStats {}
+                let pos: u64 = 0u64
+                let empty_pfx: [u8] = b""
+                while pos < raw.len() {
+                    pos = scan_one_batch(raw.view_of(), pos, empty_pfx, false, mut st, mut scratch)?
+                }
+                assert st.records == 4u64
+            }
+        }
+    }
+}
+
 test "SimFsFaults EIO / ENOSPC / short_write_at: failed append rolls back cleanly without corrupting log" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs } {

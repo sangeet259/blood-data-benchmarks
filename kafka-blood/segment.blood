@@ -243,7 +243,12 @@ pub fn open_segment_pair(
         .Ok(meta) => {
             // POSIX crash durability: flush parent directory entry so newly created `.log`/`.index`
             // files cannot vanish on sudden power loss (verified by `std.sim.SimDisk`).
-            let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+            let sync_res = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+            if sync_res is .Err(_) {
+                std.sys.Fs.close_quiet(move log_fd)
+                std.sys.Fs.close_quiet(move idx_fd)
+                fail SegmentError.Io
+            }
             (meta, move log_fd, move idx_fd)
         }
         .Err(e) => {
@@ -276,9 +281,13 @@ pub fn PartitionLog.open(
 ) -> PartitionLog needs { std.sys.Fs } fails { SegmentError } {
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail SegmentError.Io }
     if (try std.path.parent(dir)) is .Ok(parent_dir) && parent_dir.len() > 0u64 {
-        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir))
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir)) catch {
+            std.sys.IoError { .. } => fail SegmentError.Io
+        }
     }
-    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch {
+        std.sys.IoError { .. } => fail SegmentError.Io
+    }
     let base_offsets: Vec<i64> = []
     let listed = try std.sys.Fs.list(dir)
     if listed is .Ok(entries) {

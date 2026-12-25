@@ -632,6 +632,14 @@ pub fn compact_log_file(
     rewrite_index_fd(ifd, idx_entries.view_of(), false)?
     if do_fsync {
         std.sys.Fs.sync(ifd, std.os.SyncMode.Stable) catch { std.sys.IoError { .. } => fail SegmentError.Io }
+        if (try std.path.parent(out_dir)) is .Ok(parent_dir) && parent_dir.len() > 0u64 {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir)) catch {
+                std.sys.IoError { .. } => fail SegmentError.Io
+            }
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(out_dir)) catch {
+            std.sys.IoError { .. } => fail SegmentError.Io
+        }
     }
     stats
 }
