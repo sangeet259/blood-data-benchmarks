@@ -64,7 +64,7 @@ On the first 32-seed `std.sim.SimDisk` power-loss sweep, newly created `.log`/`.
 | **Official `kafka-producer-perf-test`** (low-lat 50k) | `1x1` | `22.7k` (G1) / `27.1k` (ZGC) | **`27.6k msg/s`** | **1.02x tie vs ZGC** (`1.22x` vs G1) |
 | **Official `kafka-consumer-perf-test`** (200k) | `1x1` | `116.7` (G1) / `133.6 MB/s` (ZGC) | `129.2 MB/s` (`rebal 0.54 s`) | **0.97x tie vs ZGC** (client JVM bound) |
 | **Sync 4-conn `wire-client` `b=1` / `b=16`**\* | `1x1` | `14.5k` (`p50 251 us`) / `120.3k msg/s` | **`36.2k`** (`p50 96 us`) / **`137.1k msg/s`** | **2.50x / 1.14x** (\*1 in-flight/conn = RTT-bound, not broker ceiling) |
-| **Literal `fsync-stable` `b=1` / `b=16`** (1 conn) | `1x1` | `145.8` (`p50 6.02`) / `2,140 msg/s` (`p50 6.95`, `p99 14.1 ms`) | `225.9` (`p50 4.05`) / `1,212 msg/s` (`p50 6.33`, `p99 124.6 ms`) | `b=16` is `0.57x` throughput (faster median, `124.6 ms` `p99` spike; noisy `overlayfs` disk) |
+| **Literal `fsync-stable` `b=1` / `b=16`** (1 conn) | `1x1` | `145.8` (`p50 6.02`) / `2,140 msg/s` (`p50 6.95`, `p99 14.1 ms`) | `225.9` (`p50 4.05`) / `1,212 msg/s` (`p50 6.33`, `p95 58.7`, `p99 124.6 ms`) | `b=16` is `0.57x` throughput (faster median, heavy tail on `overlayfs` disk) |
 
 ---
 
