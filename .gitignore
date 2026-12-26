@@ -24,3 +24,4 @@ baselines/kafka/kafka_2.13-*/
 *.timeindex
 !results/**/*.log
 !results/**/*.json
+!results/final/cdc/verifier_*.ndjson
