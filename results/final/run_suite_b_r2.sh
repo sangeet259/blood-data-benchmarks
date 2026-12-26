@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-OUT="/home/antigravity/blood-bench/verify-report/final/tsdb"
-GO_BASE="/home/antigravity/blood-bench/baselines/prometheus-tsdb"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+OUT="${OUT_DIR:-${ROOT}/results/final/tsdb}"
+GO_BASE="${ROOT}/baselines/prometheus-tsdb"
 GO_BIN="${GO_BASE}/bin/bench_prom_tsdb"
-BLOOD_V3="/home/antigravity/blood-bench/tsdb-blood/tsdb-blood"
-BLOOD_V4="/home/antigravity/blood-bench/tsdb-blood/tsdb-blood-v4"
+BLOOD_V3="${ROOT}/tsdb-blood/tsdb-blood"
+BLOOD_V4="${ROOT}/tsdb-blood/tsdb-blood-v4"
 WORKERS="4"
 
 mkdir -p "${OUT}"

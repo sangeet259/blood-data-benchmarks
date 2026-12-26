@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-OUT="/home/antigravity/blood-bench/verify-report/final/kafka"
-KAFKA_BASE="/home/antigravity/blood-bench/baselines/kafka"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+OUT="${OUT_DIR:-${ROOT}/results/final/kafka}"
+KAFKA_BASE="${ROOT}/baselines/kafka"
 KAFKA_HOME="${KAFKA_BASE}/kafka_2.13-4.4.0"
 WIRE_BIN="${KAFKA_BASE}/bin/kafka_wire_bench"
-BLOOD_KAFKA="/home/antigravity/blood-bench/kafka-blood"
+BLOOD_KAFKA="${ROOT}/kafka-blood"
 BROKER_BIN="${BLOOD_KAFKA}/bin/kafka-blood-broker-rel"
 LOG_BIN="${BLOOD_KAFKA}/bin/kafka-blood-log-rel"
 LOG_FILE="${KAFKA_BASE}/data-full/bench-compact-0/00000000000000000000.log"

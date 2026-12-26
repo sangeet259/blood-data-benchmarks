@@ -182,7 +182,7 @@ All measurements ran **strictly sequentially** on an idle 4-vCPU KVM VM (`0` str
 
 ## 5. Raw Receipts Index (`results/`)
 
-- `FINAL_AUDIT_AND_RESULTS.md` (this report), `AUDIT_AND_RESULTS.md` (Round-1 notes), and `sysinfo.txt`.
+- `FINAL_AUDIT_AND_RESULTS.md` (this report) and `sysinfo.txt`.
 - `final/cdc/`: `pipeline_verifier.{yaml,json}`, `pipeline_batched_tuned.yaml`, `tiny_bench.c`, `cold_start_tiny_bench.{json,txt}`, `rc_1t_batched_tuned_gogc200.json`, `test_cdc_blood.log` (`9/9`), and all Redpanda Connect & `cdc-blood` JSON metrics and `cdc_tool verify` logs.
 - `final/kafka/`: `test_kafka_blood.log` (`9/9`), `blood_rel_compact_retain_r{1,2,3}.json` & `blood_compact_verify.json` (post-`sync_dir_os` compaction receipts), Round-2 `kafka-blood-log-rel` + `kafka-blood-broker-rel` (`pagecache` & `fsync-stable`) JSON receipts, official CLI perf logs, and `kafka-dump-log.sh` logs.
 - `final/tsdb/`: `test_tsdb_blood.log` (`12/12`), `verify_gorilla_r2.log` (`202` chunks PASS), 102 JSON receipts covering Go `full_500k` (`GOGC=50/100/200`) and Round-2 `tsdb-blood` (`100k`/`250k`/`500k`, live + cold).

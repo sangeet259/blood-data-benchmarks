@@ -108,5 +108,5 @@ chmod +x scripts/setup_upstream.sh
 - `tsdb-blood/` - Unified 64-stripe Prometheus TSDB engine in Blood
 - `baselines/` - Unmodified upstream harness code (Go/Java), configs, specs, and runner scripts
 - `charts/` - 2x PNG benchmark charts
-- `results/` - Benchmark reports (`FINAL_AUDIT_AND_RESULTS.md`, `AUDIT_AND_RESULTS.md`) and raw JSON/log receipts (including `results/final/cdc/cold_start_tiny_bench.json`, `rc_1t_batched_tuned_gogc200.json`, and `results/final/kafka/blood_rel_compact_retain_r1..3.json`)
+- `results/` - Benchmark report (`FINAL_AUDIT_AND_RESULTS.md`) and raw JSON/log receipts (including `results/final/cdc/cold_start_tiny_bench.json`, `rc_1t_batched_tuned_gogc200.json`, and `results/final/kafka/blood_rel_compact_retain_r1..3.json`)
 - `scripts/setup_upstream.sh` - End-to-end setup & build script

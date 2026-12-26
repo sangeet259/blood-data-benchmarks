@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-OUT="/home/antigravity/blood-bench/verify-report/final/cdc"
-BASE="/home/antigravity/blood-bench/cdc-bench/baseline"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+OUT="${OUT_DIR:-${ROOT}/results/final/cdc}"
+BASE="${ROOT}/baselines/cdc"
 RC="${BASE}/bin/redpanda-connect"
 TOOL="${BASE}/bin/cdc_tool"
-BLOOD_DIR="/home/antigravity/blood-bench/cdc-bench/cdc-blood"
+BLOOD_DIR="${ROOT}/cdc-blood"
 DATA500K="${BASE}/data/cdc_500k.ndjson"
 GOLDEN500K="${BASE}/out/golden_500k.json"
 ONE_LINE="${OUT}/one_line.ndjson"
