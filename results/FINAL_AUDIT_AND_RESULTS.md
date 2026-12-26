@@ -24,7 +24,7 @@ All measurements ran **strictly sequentially** on an idle 4-vCPU KVM VM (`0` str
 | **`cdc-blood-rel`** (primary fair) | `blood build --release` (`x86-64-v3`) | **863.4 KiB** (`884,112 B`) | `0` | `0` | `2,996` | `0` |
 | `cdc-blood` (`-thin`) | `blood build --release --lto=thin` (`x86-64-v3`) | **863.4 KiB** (`884,112 B`) | `0` | `0` | `3,071` | `0` |
 | Redpanda Connect `v4.125.0` | Upstream Linux x86_64 release | **333.89 MiB** (`350,113,952 B`) | Go runtime | `0` | Yes | Yes |
-| **`kafka-blood-broker-rel`** (primary fair) | `blood build --release` (`x86-64-v3`) | **715.4 KiB** (`732,560 B`) | `0` | `0` | `1,871` | `0` |
+| **`kafka-blood-broker-rel`** (primary fair) | `blood build --release` (`x86-64-v3`) | **719.4 KiB** (`736,656 B`) | `0` | `0` | `1,871` | `0` |
 | **`kafka-blood-log-rel`** (primary fair) | `blood build --release` (`x86-64-v3`) | **839.4 KiB** (`859,536 B`) | `0` | `0` | `2,625` | `0` |
 | Apache Kafka `4.4.0` distro | Official tarball + OpenJDK 21 runtime | **136 MiB** (+ ~200+ MiB JDK) | JVM | JVM JIT | JVM JIT | SSE4.2 |
 | **`tsdb-blood`** (primary fair) | `blood build --release` (`x86-64-v3`) | **1.74 MiB** (`1,826,192 B`) | `0` | `0` | `10,029` | `0` |
@@ -103,7 +103,7 @@ All measurements ran **strictly sequentially** on an idle 4-vCPU KVM VM (`0` str
 | **Literal `fsync-stable` `b=1`** (1 conn, 8s) | `145.8 msg/s` (`p50 6.02 / p99 16.26 ms`) | - | **`225.9 msg/s` (`p50 4.05 / p99 8.11 ms`, `1.36 MiB`)** | **1.55x faster, 2.00x lower p99, 297x less RAM** |
 | **Literal `fsync-stable` `b=16`** (1 conn, 8s) | **`2,140 msg/s`** (`p50 6.95 / p99 14.12 ms`) | - | `1,212 msg/s` (`p50 6.33 / p95 58.7 / p99 124.6 ms`, `1.38 MiB`) | **0.57x throughput** (faster `p50`, heavy tail on `overlayfs` disk; see §4 #2) |
 
-*\*During Round-2 `ol_15k_b1`, one ~125 ms Linux `overlayfs` dirty-page writeback stall lifted `p99` to `86.6 ms` while `p50=0.49 ms` and `p95=1.90 ms` (in Round 1 on the identical workload, `p99=1.39 ms`); Kafka G1/ZGC both saturated past their 14.4k ceiling and collapsed to `p99=1,402-1,494 ms`.*
+*\*During Round-2 `ol_15k_b1`, one ~125 ms Linux `overlayfs` dirty-page writeback stall lifted `p99` to `86.6 ms` while `p50=0.49 ms` and `p95=1.90 ms` (in Round 1 on the identical workload, `p99=1.39 ms`); under the 4-conn synchronous `wire-client` (1 in-flight request/conn), Kafka G1/ZGC hit ~13-14.5k msg/s and queued to `p99=1,402-1,494 ms`.*
 
 ---
 
@@ -182,8 +182,8 @@ All measurements ran **strictly sequentially** on an idle 4-vCPU KVM VM (`0` str
 
 ## 5. Raw Receipts Index (`results/`)
 
-- `FINAL_AUDIT_AND_RESULTS.md` (this report) and `sysinfo.txt`.
-- `final/cdc/`: `pipeline_verifier.{yaml,json}`, `pipeline_batched_tuned.yaml`, `tiny_bench.c`, `cold_start_tiny_bench.{json,txt}`, `rc_1t_batched_tuned_gogc200.json`, `test_cdc_blood.log` (`9/9`), and all Redpanda Connect & `cdc-blood` JSON metrics and `cdc_tool verify` logs.
-- `final/kafka/`: `test_kafka_blood.log` (`9/9`), `blood_rel_compact_retain_r{1,2,3}.json` & `blood_compact_verify.json` (post-`sync_dir_os` compaction receipts), Round-2 `kafka-blood-log-rel` + `kafka-blood-broker-rel` (`pagecache` & `fsync-stable`) JSON receipts, official CLI perf logs, and `kafka-dump-log.sh` logs.
+- `FINAL_AUDIT_AND_RESULTS.md` (this report), `AUDIT_AND_RESULTS.md` (superseded Round-1 notes, kept for provenance), and `sysinfo.txt`.
+- `final/cdc/`: `pipeline_verifier.{yaml,json}`, `verifier_{rc,blood_1t,blood_4t}.ndjson`, `verifier_parity.log`, `pipeline_batched_tuned.yaml`, `tiny_bench.c`, `cold_start_tiny_bench.{json,txt}`, `rc_1t_batched_tuned_gogc200.json`, `test_cdc_blood.log` (`9/9`), and all Redpanda Connect & `cdc-blood` JSON metrics and `cdc_tool verify` logs.
+- `final/kafka/`: `test_kafka_blood.log` (`9/9` passing) & `test_kafka_blood_without_sync_dir.log` (`7/9` passed, `2` `SimDisk` failures without `sync_dir_os`), `blood_rel_compact_retain_r{1,2,3}.json` & `blood_compact_verify.json`, `blood_compact_dumplog_verify.txt`, `blood_broker_index_dumplog_verify.txt`, `blood_r2_{pc,fs}_dumplog_verify.txt`, Round-2 `kafka-blood-log-rel` + `kafka-blood-broker-rel` JSON receipts, and official CLI perf logs.
 - `final/tsdb/`: `test_tsdb_blood.log` (`12/12`), `verify_gorilla_r2.log` (`202` chunks PASS), 102 JSON receipts covering Go `full_500k` (`GOGC=50/100/200`) and Round-2 `tsdb-blood` (`100k`/`250k`/`500k`, live + cold).
-- Round-1 quiet upstream baseline receipts preserved at `kafka-log/`, `kafka-broker/`, and `tsdb/`.
+- Round-1 quiet upstream baseline receipts and scripts preserved at `kafka-log/`, `kafka-broker/`, `tsdb/`, and `run_suite_*.sh`.

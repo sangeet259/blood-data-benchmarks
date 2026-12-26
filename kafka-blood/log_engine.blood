@@ -505,7 +505,8 @@ pub fn compact_log_bytes(
                     let blen: u64 = out.len() - cur_batch_start
                     if idx_entries.len() == 0u64 || bytes_since_idx >= index_interval {
                         idx_entries.push(IndexEntry {
-                            rel_offset: (cur_base_off - seg_base_offset).to_u32(),
+                            rel_offset: (cur_base_off + cur_last_delta.to_i64() - seg_base_offset).to_u32(),
+                            base_rel: (cur_base_off - seg_base_offset).to_u32(),
                             position: cur_batch_start.to_u32(),
                         })
                         bytes_since_idx = 0u64
@@ -559,7 +560,8 @@ pub fn compact_log_bytes(
         )
         if idx_entries.len() == 0u64 || bytes_since_idx >= index_interval {
             idx_entries.push(IndexEntry {
-                rel_offset: (cur_base_off - seg_base_offset).to_u32(),
+                rel_offset: (cur_base_off + cur_last_delta.to_i64() - seg_base_offset).to_u32(),
+                base_rel: (cur_base_off - seg_base_offset).to_u32(),
                 position: cur_batch_start.to_u32(),
             })
         }

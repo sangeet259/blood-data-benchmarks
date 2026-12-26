@@ -33,10 +33,11 @@ pub enum FsyncMode {
     Stable,
 }
 
-/// Exact 8-byte on-disk Kafka `.index` entry: `(relativeOffset: u32 BE, physicalPosition: u32 BE)`.
+/// In-memory sparse index entry (on-disk `.index` writes Kafka's exact 8-byte `(last_rel_offset: u32 BE, position: u32 BE)`).
 @derive(Copy, Eq)
 pub struct IndexEntry {
     pub rel_offset: u32,
+    pub base_rel: u32,
     pub position: u32,
 }
 
@@ -175,12 +176,13 @@ pub fn recover_segment(
                     torn = true
                     break
                 }
+                let last_off: i64 = hdr.base_offset + hdr.last_offset_delta.to_i64()
                 if entries.len() == 0u64 || bytes_since_idx >= index_interval {
-                    let rel: u32 = (hdr.base_offset - base_offset).to_u32()
-                    entries.push(IndexEntry { rel_offset: rel, position: pos.to_u32() })
+                    let rel: u32 = (last_off - base_offset).to_u32()
+                    let brel: u32 = (hdr.base_offset - base_offset).to_u32()
+                    entries.push(IndexEntry { rel_offset: rel, base_rel: brel, position: pos.to_u32() })
                     bytes_since_idx = 0u64
                 }
-                let last_off: i64 = hdr.base_offset + hdr.last_offset_delta.to_i64()
                 has_batches = true
                 next_off = last_off + 1i64
                 pos += hdr.total_len
@@ -395,9 +397,11 @@ pub fn PartitionLog.append_batches(
     while pos < n {
         let b_base: i64 = read_i64_be(raw, pos)
         let b_len: u64 = 12u64 + read_i32_be(raw, pos + 8u64).to_u64()
+        let b_last_delta: i32 = read_i32_be(raw, pos + 23u64)
         let phys_pos: u64 = write_pos + pos
         if (orig_idx_count + idx_written == 0u64) || bytes_since >= interval {
-            let rel: u32 = (b_base - seg_base).to_u32()
+            let rel: u32 = (b_base + b_last_delta.to_i64() - seg_base).to_u32()
+            let brel: u32 = (b_base - seg_base).to_u32()
             let pos32: u32 = phys_pos.to_u32()
             put_u32_be(mut idx_entry_buf, 0u64, rel)
             put_u32_be(mut idx_entry_buf, 4u64, pos32)
@@ -408,7 +412,7 @@ pub fn PartitionLog.append_batches(
                 let _ = try std.sys.Fs.truncate(p.idx_fds[last_idx], orig_idx_count * 8u64)
                 fail e
             }
-            p.metas[last_idx].index_entries.push(IndexEntry { rel_offset: rel, position: pos32 })
+            p.metas[last_idx].index_entries.push(IndexEntry { rel_offset: rel, base_rel: brel, position: pos32 })
             idx_written += 1u64
             bytes_since = 0u64
         }
@@ -541,7 +545,7 @@ pub fn PartitionLog.lookup_fetch(
             let best: u64 = 0u64
             while lo < hi {
                 let mid: u64 = lo + ((hi - lo) >> 1u64)
-                if entries[mid].rel_offset <= target_rel {
+                if entries[mid].base_rel <= target_rel {
                     best = mid
                     lo = mid + 1u64
                 } else {
@@ -549,7 +553,7 @@ pub fn PartitionLog.lookup_fetch(
                 }
             }
             scan_pos = entries[best].position.to_u64()
-            if entries[best].rel_offset == target_rel {
+            if entries[best].base_rel == target_rel {
                 exact_hit = true
             }
         }
@@ -592,7 +596,7 @@ pub fn PartitionLog.lookup_fetch(
         }
         if has_best && entries[best_idx].position.to_u64() > start_pos {
             let end_pos: u64 = entries[best_idx].position.to_u64()
-            let next_off: i64 = seg_base + entries[best_idx].rel_offset.to_i64()
+            let next_off: i64 = seg_base + entries[best_idx].base_rel.to_i64()
             p.metas[seg_idx].last_fetch_next_off = next_off
             p.metas[seg_idx].last_fetch_next_pos = end_pos
             return (seg_idx, start_pos, end_pos - start_pos)

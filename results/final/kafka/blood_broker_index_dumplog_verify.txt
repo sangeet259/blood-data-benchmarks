@@ -1,0 +1,9 @@
+=== kafka-dump-log.sh --verify-index-only on broker .index ===
+Dumping /tmp/broker-dumplog-check/data/verify-idx-0/00000000000000000000.index
+exit_code=0
+
+=== kafka-dump-log.sh --verify-index-only --deep-iteration on broker .log (summary) ===
+exit_code=0
+isvalid_true_batches=40
+isvalid_false_batches=0
+mismatch_lines=0

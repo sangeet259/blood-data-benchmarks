@@ -1,0 +1,12 @@
+query-v2 test scope=reaching release=true
+kafka_blood.SimDisk power-loss sweep: every fsynced batch survives crash and torn tails cleanly truncate (depth 0, Direct) release
+  fail cases=1: blood failure: assert failed in kafka_blood:kafka_blood.simdisk_crash_round#2e8fcfb2d2266458025e0cd2bcf49b48dbd25ae70a7aaefef9cdb60aeeeba38d#661402ff0b9e (verify_tests.blood:293)
+0 < 4
+
+  rerun: blood test 'kafka_blood.SimDisk power-loss sweep: every fsynced batch survives crash and torn tails cleanly truncate' --engine native --release
+kafka_blood.SimDisk power-loss sweep: fsynced compact_log_file output survives crash (depth 0, Direct) release
+  fail cases=1: blood failure: assert failed in kafka_blood:kafka_blood.SimDisk power-loss sweep: fsynced compact_log_file output survives crash#897fc61099e6 (verify_tests.blood:345)
+0 != 4
+
+  rerun: blood test 'kafka_blood.SimDisk power-loss sweep: fsynced compact_log_file output survives crash' --engine native --release
+listed=0 picked=9 executed=9 passed=7 failed=2 skipped=0 refused=0

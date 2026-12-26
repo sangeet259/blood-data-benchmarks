@@ -1,0 +1,10 @@
+=== Unseen 4th config (pipeline_verifier) byte-for-byte parity receipt ===
+  1116 verifier_rc.ndjson
+  1116 verifier_blood_1t.ndjson
+  1116 verifier_blood_4t.ndjson
+  3348 total
+9827d0dd3f3d29592b426168e9cec32955d26ea984288778b3c267721283541c  verifier_rc.ndjson
+9827d0dd3f3d29592b426168e9cec32955d26ea984288778b3c267721283541c  verifier_blood_1t.ndjson
+9827d0dd3f3d29592b426168e9cec32955d26ea984288778b3c267721283541c  verifier_blood_4t.ndjson
+cmp verifier_rc.ndjson verifier_blood_1t.ndjson: IDENTICAL (exit 0)
+cmp verifier_rc.ndjson verifier_blood_4t.ndjson: IDENTICAL (exit 0)

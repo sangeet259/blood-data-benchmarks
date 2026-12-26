@@ -111,7 +111,7 @@ Compiled directly against `kafka_2.13-4.4.0/libs/*` using real upstream `Unified
 - **Fairness audit findings**:
   1. Verified via `javap -c Cleaner`: Apache Kafka's `Cleaner` calls `LogSegment.flush()` (`fsync`) on the newly written compacted `.log` + `.index` segment before swapping. Blood's `kafka-blood-log compact` MUST also `fsync`/`fdatasync` its compacted output `.log` + `.index` for 100% apples-to-apples fairness.
   2. Live broker tests support both `pagecache` (Kafka default) and `fsync` (`log.flush.interval.messages=1`), and both `g1gc` and `zgc` (`-XX:+UseZGC -XX:+ZGenerational`), with `taskset` core separation (`0-1` broker, `2-3` client) and 10s JVM warm-up.
-- **One-command quiet-machine baseline runner (for independent verifier)**:
+- **One-command quiet-machine baseline runner**:
   ```bash
   ./scripts/run_quiet_baseline.sh out/quiet-baseline 1024 0-1 2-3
   ```

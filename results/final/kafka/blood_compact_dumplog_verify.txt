@@ -1,0 +1,22 @@
+=== kafka-dump-log.sh --verify-index-only on compacted .index ===
+Dumping /tmp/compact-dumplog-check/00000000000000004725.index
+exit_code=0
+
+=== kafka-dump-log.sh --verify-index-only --deep-iteration on compacted .log (summary) ===
+exit_code=0
+total_lines=150434
+isvalid_true_batches=412
+isvalid_false_batches=0
+mismatch_lines=0
+--- first 5 lines ---
+Dumping /tmp/compact-dumplog-check/00000000000000004725.log
+Log starting offset: 4725
+baseOffset: 4725 lastOffset: 402788 count: 246 baseSequence: -1 lastSequence: -1 producerId: -1 producerEpoch: -1 partitionLeaderEpoch: 0 isTransactional: false isControl: false deleteHorizonMs: OptionalLong.empty position: 0 CreateTime: 1700000805576 size: 65781 magic: 2 compresscodec: none crc: 4269409617 isvalid: true
+| offset: 4725 CreateTime: 1700000009450 keySize: 16 valueSize: 256 sequence: -1 headerKeys: []
+| offset: 28514 CreateTime: 1700000057028 keySize: 16 valueSize: 256 sequence: -1 headerKeys: []
+--- last 5 lines ---
+  998998 is followed by 999000
+  999316 is followed by 999318
+  999318 is followed by 999320
+  999587 is followed by 999589
+  999806 is followed by 999808

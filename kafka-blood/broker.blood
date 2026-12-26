@@ -1,6 +1,6 @@
 /// Non-blocking `std.sys.Poll` (epoll) reactor for `kafka-blood-broker`.
 ///
-/// Key perf idioms from PERF_PLAYBOOK.md:
+/// Key performance idioms:
 /// - Flat connection slot arrays (`fds: Vec<Option<Fd>>` + `conns: Vec<ConnState>` + `free: Vec<u32>`).
 /// - Read-cursor RX buffer `(rx, rx_off)` — zero `EagerFrontCompact` O(N^2) shifts; releases oversized
 ///   buffers back to `Bytes.new()` when drained so idle RSS stays tiny.

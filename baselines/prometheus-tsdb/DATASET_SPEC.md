@@ -104,6 +104,6 @@ For `q6_half_window_range`: `q6_min = base_ts_ms + (num_scrapes/4)*step_ms`, `q6
 ./bin/bench_prom_tsdb query -db work/db -data data/full_100k.bin -iters 5 -wal-compress=none -out-json out/query.json -golden out/golden.json
 ./bin/bench_prom_tsdb verify-gorilla -input /path/to/blood_xor_chunks.bin
 
-# One-command quiet-machine full baseline (for independent verifier)
+# One-command quiet-machine full baseline
 ./scripts/run_quiet_baseline.sh out/quiet-baseline 0-3 4
 ```

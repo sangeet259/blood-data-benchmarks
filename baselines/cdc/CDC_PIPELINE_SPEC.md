@@ -87,6 +87,6 @@ Each line is a realistic Debezium PostgreSQL CDC change-event JSON object (~530 
 # Verify alternate runtime-config proof output
 ./bin/cdc_tool verify -allow-alt -input <out_alt.ndjson> -expected out/golden_smoke_alt.json
 
-# One-command quiet-machine Redpanda Connect full 500k baseline (for independent verifier)
+# One-command quiet-machine Redpanda Connect full 500k baseline
 ./scripts/run_quiet_baseline.sh out/quiet-baseline
 ```

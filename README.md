@@ -50,7 +50,7 @@ An unseen 4th runtime config ([`results/final/cdc/pipeline_verifier.yaml`](./res
 
 Implements 14 Kafka 4.x wire APIs (`InitProducerId` hands out monotonic producer IDs so default idempotent Kafka 4.x clients connect unmodified, though per-partition sequence tracking and retry deduplication are not implemented), writes Kafka v2 `.log` + 4 KiB sparse `.index` segments (verified `0` errors by unmodified `kafka-dump-log.sh --verify-index-only --deep-iteration`), and streams `Fetch` via kernel `std.sys.Net.sendfile`.
 
-On the first 32-seed `std.sim.SimDisk` power-loss sweep, newly created `.log`/`.index` segments disappeared after simulated crashes due to a missing parent-directory `fsync` (`Fs.sync_dir_os`). Fixing that and propagating directory-sync errors in both [`kafka-blood/segment.blood`](./kafka-blood/segment.blood) and [`kafka-blood/log_engine.blood`](./kafka-blood/log_engine.blood) made all `9/9` release tests pass (including the 32-seed broker crash sweep, a 16-seed compaction crash sweep, and `pkg/verify` BFS checks).
+Removing `Fs.sync_dir_os` from [`kafka-blood/segment.blood`](./kafka-blood/segment.blood) and [`kafka-blood/log_engine.blood`](./kafka-blood/log_engine.blood) makes both `std.sim.SimDisk` power-loss tests fail immediately with `0` recovered records ([`results/final/kafka/test_kafka_blood_without_sync_dir.log`](./results/final/kafka/test_kafka_blood_without_sync_dir.log), `7/9 passed, 2 failed`); with `sync_dir_os` in place and directory-sync errors propagated, all `9/9` release tests pass ([`results/final/kafka/test_kafka_blood.log`](./results/final/kafka/test_kafka_blood.log)).
 
 | Workload (Broker `0-1`, Client `2-3`) | Runs x Iters (Blood vs Kafka) | Apache Kafka `4.4.0` (`G1GC` / `ZGC`) | `kafka-blood` (`-rel`, `v3`) | Ratio / Notes |
 |---|---:|---:|---:|---|
@@ -108,5 +108,5 @@ chmod +x scripts/setup_upstream.sh
 - `tsdb-blood/` - Unified 64-stripe Prometheus TSDB engine in Blood
 - `baselines/` - Unmodified upstream harness code (Go/Java), configs, specs, and runner scripts
 - `charts/` - 2x PNG benchmark charts
-- `results/` - Benchmark report (`FINAL_AUDIT_AND_RESULTS.md`) and raw JSON/log receipts (including `results/final/cdc/cold_start_tiny_bench.json`, `rc_1t_batched_tuned_gogc200.json`, and `results/final/kafka/blood_rel_compact_retain_r1..3.json`)
+- `results/` - Benchmark report (`FINAL_AUDIT_AND_RESULTS.md`), superseded Round-1 notes (`AUDIT_AND_RESULTS.md`, kept for provenance), repo-relative suite scripts (`run_suite_*.sh`, `final/run_suite_*.sh`), and raw JSON/log receipts (including `test_kafka_blood_without_sync_dir.log`, `blood_*_dumplog_verify.txt`, `verifier_parity.log`, `cold_start_tiny_bench.json`, and `rc_1t_batched_tuned_gogc200.json`)
 - `scripts/setup_upstream.sh` - End-to-end setup & build script
